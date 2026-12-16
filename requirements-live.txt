@@ -1,0 +1,8 @@
+# Extra packages for the live (conversational) avatar — app/live, docs/LIVE_AVATAR.md.
+#   pip install -r requirements-live.txt
+# The renderer's own requirements (torch, opencv, librosa, fastapi, uvicorn, ffmpeg on PATH)
+# are assumed. Each of these is optional: a missing one is reported when a session opens.
+faster-whisper>=1.1        # speech recognition (CPU works; GPU needs cuBLAS/cuDNN 12)
+edge-tts>=7.0              # the avatar's voice (online service, no key)
+anthropic>=2.21            # the language model (Claude); credentials: `ant auth login` or ANTHROPIC_API_KEY
+websockets>=12             # WebSocket support for uvicorn

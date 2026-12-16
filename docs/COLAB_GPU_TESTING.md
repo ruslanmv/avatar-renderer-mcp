@@ -51,6 +51,7 @@ Local machine                         Google Colab GPU runtime
 | POST | `/gpu/check` | — | `{job_id}` (nvidia-smi + torch) |
 | POST | `/setup` | `{engines:[…], core_weights}` | `{job_id}` |
 | POST | `/render/sample` | `{engine,quality_mode,text\|audio_path,use_sample,…}` | `{job_id, expected_artifact}` |
+| POST | `/bakeoff/run` | `{candidate,portrait\|image_path,clip_id,text\|audio_path,…}` | `{job_id, expected_artifact, expected_result}` |
 | POST | `/upload` (multipart) | `file=@…` | `{name}` (saved to INPUT_DIR) |
 | GET | `/jobs/{id}` | — | status, returncode, **log tail**, artifact url |
 | GET | `/artifact/{name}` | — | the rendered `.mp4` |
@@ -81,6 +82,69 @@ times out.
 6. Claude Code reads `/jobs/{id}` logs, fixes the code, repeats.
 7. Stop the notebook's last cell (or disconnect the runtime) when done.
 
+## Engine bake-off (new-engine candidates vs. what ships today)
+
+`scripts/bakeoff.py` renders a fixed test set — three bundled portraits × three
+clips (one window, a bilabial-heavy sentence, a ~60 s paragraph) — with each
+candidate on the Colab GPU and writes `bakeoff_out/report.md` plus every video.
+It only calls the allowlisted endpoints and needs no ML dependencies locally.
+
+```bash
+# first run: pull the branch, install the candidates
+# (EchoMimicV3-Flash ~25 GB, SoulX-FlashHead Lite ~8 GB, Ditto ~2.3 GB of weights)
+python scripts/bakeoff.py --branch <branch> --setup
+# only the two streaming candidates for the live avatar, against today's default
+python scripts/bakeoff.py --branch <branch> --setup --candidates flashhead_lite,ditto,engine:wav2lip_fast
+# add the Apache-2.0 FlashHead variant (6.5 GB more)
+python scripts/bakeoff.py --setup --candidates flashhead_lite,flashhead_pro,ditto
+# resume / re-run (finished pairs are skipped; --force re-renders)
+python scripts/bakeoff.py
+# quick smoke test
+python scripts/bakeoff.py --portraits professional.png --clips short
+```
+
+After a `/git/pull` that changes `colab/colab_gpu_server.py`, **restart the
+notebook's server cell** — uvicorn does not reload, so new endpoints such as
+`/bakeoff/run` only exist after a restart.
+
+| Candidate | What runs |
+|---|---|
+| `echomimic3_flash` | EchoMimicV3-Flash via its own `infer_flash.py` (`colab/bakeoff_run.py`), in a separate venv under `external_deps/echomimic_v3/.venv` |
+| `flashhead_lite` | SoulX-FlashHead 1.3B, Lite weights, via its own `generate_video.py` (`--audio_encode_mode stream`), venv under `external_deps/SoulX-FlashHead/.venv`. Output is always 512×512. **Research / non-commercial** (LTX-Video 0.9 VAE) |
+| `flashhead_pro` | the same with the Pro weights and the Wan 2.1 VAE — the Apache-2.0 variant. Opt-in (`--candidates …,flashhead_pro`) |
+| `ditto` | Ditto via its own `inference.py`, PyTorch backend, venv under `external_deps/ditto-talkinghead/.venv`. Keeps the portrait's resolution. Code Apache-2.0; the bundled InsightFace detectors are **non-commercial** |
+| `engine:<name>` | a production engine through `render_one.py` → `orchestrate()` (strict tier by default, so a pipeline engine that cannot run fails instead of being replaced) |
+
+Every candidate is measured the same way: wall time, peak GPU memory
+(`nvidia-smi`, 0.5 s poll) and the model-free metrics in
+`colab/bakeoff_metrics.py` (upper-face motion, lip↔audio correlation, sharpness,
+identity drift, seam jumps). The metrics are proxies — the videos decide.
+
+Known limits of the EchoMimicV3 run: the upstream script renders one window of
+≤81 frames (3.24 s) and reloads all weights per process, so longer clips are
+rendered as consecutive independent windows and the reported time is an upper
+bound for a warm worker. `seam_jump_ratio` shows how visible those window
+boundaries are.
+
+SoulX-FlashHead and Ditto are the **streaming** candidates for the live avatar
+(`docs/LIVE_AVATAR.md`): they generate head motion, blinks and expression
+themselves, in chunks of about a second (FlashHead) or 0.2 s (Ditto). The
+bake-off runs them offline to judge the picture first. Known limits of these runs:
+
+- FlashHead loads and compiles its model in every process, so a short clip
+  mostly measures start-up; its script also exits 0 when its own ffmpeg step
+  fails, which the runner reports as a failure instead of trusting the exit code.
+- Ditto runs on its PyTorch backend (upstream's TensorRT engines need TensorRT
+  8.6 and an Ampere+ GPU), which is slower than the numbers upstream publishes.
+  Its config file is a pickle from the model repo, loaded by upstream code on
+  the Colab VM.
+- Neither setup has been run yet: the install steps follow the upstream sources
+  and requirement files, and the first `/setup` on a real Colab session is the
+  test. The setup log prints `[OK]` / `[FAIL]` per step, including an import
+  smoke test.
+- The report ends with a **Licences** section: a candidate can look best and
+  still not be usable in a product.
+
 ## Security model
 
 1. **No SSH. No arbitrary-shell endpoint.** Only the allowlisted actions above.
@@ -99,3 +163,6 @@ times out.
 |---|---|
 | **T4** (free, 16 GB) | `simple`, `wav2lip_fast`, `wav2lip_raw`, `wav2lip_band`, `fullface`, `diff2lip`, **`musetalk`** |
 | **A100 / L4** (Pro) | all of the above **+ `latentsync`** |
+| **bake-off: `flashhead_lite` / `flashhead_pro`** | upstream gives speed (Lite: 96 fps on an RTX 4090) but no memory figure; community reports are around 5–6 GB for Lite. A T4 should fit; unverified |
+| **bake-off: `ditto`** | about 3 GB reported; a T4 should be enough. Unverified here |
+| **bake-off: `echomimic3_flash`** | upstream states 12 GB minimum; an independent benchmark measured a 33.7 GB peak at 768 px on an L40S — so a T4 run is untested (try `--size 512`) and L4/A100 is the safe choice |

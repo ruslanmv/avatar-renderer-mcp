@@ -29,6 +29,14 @@ MODEL_LICENSES = {
     "codeformer": {"commercial_ok": "verify", "license": "NTU S-Lab 1.0 (non-commercial)"},
     "liveportrait": {"commercial_ok": "verify", "license": "MIT code; InsightFace buffalo_l restricts"},
     "hallo3": {"commercial_ok": "verify", "license": "verify upstream"},
+    # Bake-off / live-avatar candidates (not production engines yet):
+    "echomimic3_flash": {"commercial_ok": "verify", "license": "Apache-2.0 per upstream (verify weights)"},
+    "flashhead_lite": {"commercial_ok": False,
+                       "license": "code Apache-2.0; Lite uses the LTX-Video 0.9 VAE (research only)"},
+    "flashhead_pro": {"commercial_ok": "verify",
+                      "license": "Apache-2.0 (code, Pro weights, Wan 2.1 VAE); verify before shipping"},
+    "ditto": {"commercial_ok": False,
+              "license": "code Apache-2.0; bundled InsightFace detectors are non-commercial"},
 }
 
 

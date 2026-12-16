@@ -31,14 +31,25 @@ def _backend() -> str:
     return (os.getenv("RENDER_BACKEND") or "auto").strip().lower()
 
 
+def _tier_video_args(config):
+    """ffmpeg output args for the tier (None → the renderer's legacy encode)."""
+    if config is None:
+        return None
+    from .modes import video_encode_args
+
+    return video_encode_args(config)
+
+
 def _try_lipsync(face_image, audio, out_path, enhancements=None, use_gfpgan=None,
-                 head_motion=False, full_face=None) -> str:
+                 head_motion=False, full_face=None, strict=False, config=None,
+                 report=None) -> str:
     from .lipsync import wav2lip_render  # heavy/lazy
 
     return wav2lip_render(
         face_image=face_image, audio=audio, out_path=out_path,
         enhancements=enhancements, use_gfpgan=use_gfpgan, head_motion=head_motion,
-        full_face=full_face,
+        full_face=full_face, video_args=_tier_video_args(config),
+        strict=strict, report=report,
     )
 
 
@@ -51,15 +62,25 @@ _INPROC_METHODS = {"simple", "wav2lip", "wav2lip_gfpgan", "wav2lip_band", "fullf
 _METHODS = _PIPELINE_METHODS | _INPROC_METHODS
 
 
-def _run_pipeline_method(method: str, *, face_image: str, audio: str, out_path: str) -> str:
-    """Route to the original high-quality render_pipeline with the chosen lip-sync."""
+def _run_pipeline_method(method: str, *, face_image: str, audio: str, out_path: str,
+                         strict: bool = False, config=None, report=None) -> str:
+    """Route to the original high-quality render_pipeline with the chosen lip-sync.
+
+    A named engine is PINNED: under strict, render_pipeline raises rather than
+    let another lip-sync model stand in for it.
+    """
     from .pipeline import render_pipeline  # heavy (torch) — lazy
 
-    kw = dict(face_image=face_image, audio=audio, out_path=out_path, quality_mode="high_quality")
+    kw = dict(face_image=face_image, audio=audio, out_path=out_path, quality_mode="high_quality",
+              strict=strict, config=config, report=report)
     if method == "musetalk":
         kw["enhancements"] = ["musetalk_lipsync"]
+        kw["lip_sync_engine"] = "musetalk"
     elif method == "latentsync":
         kw["enhancements"] = ["latentsync_lipsync"]
+        kw["lip_sync_engine"] = "latentsync"
+    elif method == "diff2lip":
+        kw["lip_sync_engine"] = "diff2lip"
     elif method == "wav2lip_pipeline":
         kw["force_wav2lip"] = True
     elif method in ("pipeline", "auto"):
@@ -70,34 +91,45 @@ def _run_pipeline_method(method: str, *, face_image: str, audio: str, out_path: 
     return render_pipeline(**kw)
 
 
-def render_method(method: str, *, face_image: str, audio: str, out_path: str, enhancements=None) -> str:
-    """Render with an explicitly chosen method (used for the comparison/bake-off)."""
+def render_method(method: str, *, face_image: str, audio: str, out_path: str, enhancements=None,
+                  strict: bool = False, config=None, report=None) -> str:
+    """Render with an explicitly chosen method (used for the comparison/bake-off).
+
+    strict/config/report carry the production contract into the renderer:
+    strict = raise instead of substituting a lower engine, config = the tier's
+    RenderConfig (its resolution/fps/crf drive the final encode), report = dict
+    filled with what actually ran.
+    """
     method = (method or "").strip().lower()
     from .simple_render import simple_render
 
     enh = list(dict.fromkeys(enhancements or []))  # de-dup, preserve order
     if method == "simple":
-        return simple_render(face_image=face_image, audio=audio, out_path=out_path)
+        tier = ({"size": config.resolution, "fps": config.fps, "crf": config.crf}
+                if config is not None else {})
+        return simple_render(face_image=face_image, audio=audio, out_path=out_path, **tier)
+    lip = dict(strict=strict, config=config, report=report)
     if method == "wav2lip":
-        # Faithful dev-v0.1.25 Wav2Lip, no GFPGAN (raw model output).
+        # Wav2Lip mouth blended into the portrait, no GFPGAN (raw model mouth).
         return _try_lipsync(face_image, audio, out_path, use_gfpgan=False,
-                            full_face=True, enhancements=enh or None)
+                            full_face=True, enhancements=enh or None, **lip)
     if method == "wav2lip_gfpgan":
-        # Restored original: full-face paste-back + per-frame GFPGAN.
+        # Wav2Lip mouth blended into the portrait + GFPGAN on every frame.
         return _try_lipsync(face_image, audio, out_path, use_gfpgan=True,
-                            full_face=True, enhancements=enh or None)
+                            full_face=True, enhancements=enh or None, **lip)
     if method == "wav2lip_band":
-        # Anti-flicker variant: mouth-band blend on a GFPGAN'd static base.
+        # Anti-flicker variant: mouth region composited on a GFPGAN'd static base.
         return _try_lipsync(face_image, audio, out_path, use_gfpgan=True,
-                            full_face=False, enhancements=enh or None)
+                            full_face=False, enhancements=enh or None, **lip)
     if method == "fullface":
         enh = list(dict.fromkeys(enh + ["eye_gaze_blink"]))
         return _try_lipsync(
             face_image, audio, out_path,
-            use_gfpgan=True, head_motion=True, full_face=False, enhancements=enh,
+            use_gfpgan=True, head_motion=True, full_face=False, enhancements=enh, **lip,
         )
     if method in _PIPELINE_METHODS:
-        return _run_pipeline_method(method, face_image=face_image, audio=audio, out_path=out_path)
+        return _run_pipeline_method(method, face_image=face_image, audio=audio, out_path=out_path,
+                                    strict=strict, config=config, report=report)
     raise ValueError(f"Unknown method: {method}")
 
 
@@ -226,39 +258,70 @@ def orchestrate(
             "license": license_info(chosen).get("license")}
 
     out = None
+    ran: dict = {}  # filled by the renderer with what actually ran
     try:
         log.info("Orchestrate: mode=%s engine=%s strict=%s", quality_mode, chosen, strict)
-        out = eng.get(chosen)._run(face_image=face_image, audio=audio, out_path=out_path)
+        out = eng.get(chosen).run(face_image=face_image, audio=audio, out_path=out_path,
+                                  strict=strict, config=config, report=ran)
     except Exception as exc:
         if strict:
             raise RuntimeError(f"'{quality_mode}' render failed on engine '{chosen}': {exc}") from exc
         log.warning("Engine '%s' failed (%s); trying fallbacks.", chosen, exc)
         prov["fallback_used"] = True
+        prov["fallback_reason"] = str(exc)
         for fb in ("wav2lip_fast", "simple"):
             if fb == chosen or not (eng.has(fb) and eng.get(fb).is_available()):
                 continue
             try:
-                out = eng.get(fb)._run(face_image=face_image, audio=audio, out_path=out_path)
+                ran = {}
+                out = eng.get(fb).run(face_image=face_image, audio=audio, out_path=out_path,
+                                      strict=False, config=config, report=ran)
                 prov["engine"] = fb
                 break
             except Exception as fexc:
                 log.warning("Fallback '%s' failed: %s", fb, fexc)
         if out is None:
-            out = simple_render(face_image=face_image, audio=audio, out_path=out_path)
+            ran = {}
+            out = simple_render(face_image=face_image, audio=audio, out_path=out_path,
+                                size=config.resolution, fps=config.fps, crf=config.crf)
             prov["engine"] = "simple"
 
+    _record_run(prov, ran)
+    _quality_gate(out, config=config, provenance=prov, quality_mode=quality_mode, strict=strict)
+    return out
+
+
+def _record_run(provenance: dict, ran: dict) -> None:
+    """Fold the renderer's own account of what ran into the provenance, so a
+    downgrade inside the renderer is visible in quality_report.json."""
+    if not ran:
+        return
+    provenance["ran"] = ran
+    if ran.get("degraded"):
+        provenance["fallback_used"] = True
+        provenance["degraded"] = list(ran["degraded"])
+
+
+def _quality_gate(out: str, *, config, provenance: dict, quality_mode: str, strict: bool) -> None:
+    """Write quality_report.json next to the output and enforce the strict gate.
+
+    Non-strict tiers: best-effort (a metrics failure never breaks the render).
+    Strict tiers: a failed gate OR a gate that could not be evaluated raises —
+    premium delivery is gated on the report, so "could not check" is not a pass.
+    """
     try:
         from .quality import compute_quality_report, write_quality_report
-        report = compute_quality_report(out, config=config, provenance=prov)
+
+        report = compute_quality_report(out, config=config, provenance=provenance)
         write_quality_report(str(Path(out).parent), report)
-        log.info("Quality report: passed=%s metrics=%s", report.get("passed"), report.get("metrics"))
-        if strict and not report.get("passed", True):
-            raise RuntimeError(f"'{quality_mode}' quality gate failed: {report.get('failures')}")
-    except RuntimeError:
-        raise
     except Exception as exc:
+        if strict:
+            raise RuntimeError(f"'{quality_mode}' quality gate could not run: {exc}") from exc
         log.warning("Quality report skipped: %s", exc)
-    return out
+        return
+    log.info("Quality report: passed=%s metrics=%s", report.get("passed"), report.get("metrics"))
+    if strict and not report.get("passed", True):
+        raise RuntimeError(f"'{quality_mode}' quality gate failed: {report.get('failures')}")
 
 
 def _try_pipeline(**kwargs) -> str:
@@ -311,9 +374,11 @@ def render(
     }
 
     out: Optional[str] = None
+    ran: dict = {}  # filled by the renderer with what actually ran
     try:
         log.info("Rendering: mode=%s method=%s strict=%s", quality_mode, chosen, strict)
-        out = render_method(chosen, face_image=face_image, audio=audio, out_path=out_path, enhancements=eff_enh)
+        out = render_method(chosen, face_image=face_image, audio=audio, out_path=out_path,
+                            enhancements=eff_enh, strict=strict, config=config, report=ran)
     except Exception as exc:
         if strict or not config.allow_fallback:
             # Never deliver a degraded result for a strict tier.
@@ -323,31 +388,26 @@ def render(
         # Soft fallback chain: best models → in-process Wav2Lip+GFPGAN → ffmpeg.
         log.warning("Method '%s' failed (%s); trying fallbacks.", chosen, exc)
         provenance["fallback_used"] = True
+        provenance["fallback_reason"] = str(exc)
         for fb in ("wav2lip_gfpgan", "simple"):
             if fb == chosen:
                 continue
             try:
-                out = render_method(fb, face_image=face_image, audio=audio, out_path=out_path, enhancements=eff_enh)
+                ran = {}
+                out = render_method(fb, face_image=face_image, audio=audio, out_path=out_path,
+                                    enhancements=eff_enh, strict=False, config=config, report=ran)
                 provenance["method"] = fb
                 break
             except Exception as fexc:
                 log.warning("Fallback '%s' failed: %s", fb, fexc)
         if out is None:
-            out = simple_render(face_image=face_image, audio=audio, out_path=out_path)
+            ran = {}
+            out = simple_render(face_image=face_image, audio=audio, out_path=out_path,
+                                size=config.resolution, fps=config.fps, crf=config.crf)
             provenance["method"] = "simple"
 
-    # Quality report + premium gate (best-effort; never breaks non-strict).
-    try:
-        from .quality import compute_quality_report, write_quality_report
-
-        report = compute_quality_report(out, config=config, provenance=provenance)
-        write_quality_report(str(Path(out).parent), report)
-        log.info("Quality report: passed=%s metrics=%s", report.get("passed"), report.get("metrics"))
-        if strict and not report.get("passed", True):
-            raise RuntimeError(f"'{quality_mode}' quality gate failed: {report.get('failures')}")
-    except RuntimeError:
-        raise
-    except Exception as exc:
-        log.warning("Quality report skipped: %s", exc)
+    # Quality report + strict gate (best-effort for non-strict tiers).
+    _record_run(provenance, ran)
+    _quality_gate(out, config=config, provenance=provenance, quality_mode=quality_mode, strict=strict)
 
     return out

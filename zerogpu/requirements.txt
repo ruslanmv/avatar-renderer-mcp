@@ -12,7 +12,11 @@ pydantic>=2,<3
 pydantic-settings>=2,<3
 
 # In-process Wav2Lip lip-sync (talking-face motion)
-opencv-python-headless
+# OpenCV 5.x drops cv2.CascadeClassifier (Haar face detection). Pin BOTH wheels:
+# gfpgan/basicsr/facexlib depend on opencv-python, which would otherwise install
+# 5.x over the headless build.
+opencv-python-headless<5
+opencv-python<5
 librosa
 soundfile
 

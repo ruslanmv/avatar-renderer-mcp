@@ -28,6 +28,29 @@ No 3D modeling. No motion capture. No video editing. Just AI.
 
 ---
 
+## Examples
+
+One still portrait and a short script each. The voice, the lip movement, the blinks and the gestures are generated — nothing was filmed. Click a picture to play the clip.
+
+<table>
+  <tr>
+    <td align="center" width="25%"><a href="frontend/public/showcase/welcome.mp4"><img src="frontend/public/showcase/welcome.jpg" alt="Product welcome" width="200"/></a></td>
+    <td align="center" width="25%"><a href="frontend/public/showcase/lesson.mp4"><img src="frontend/public/showcase/lesson.jpg" alt="Lesson intro" width="200"/></a></td>
+    <td align="center" width="25%"><a href="frontend/public/showcase/creator.mp4"><img src="frontend/public/showcase/creator.jpg" alt="Creator update" width="200"/></a></td>
+    <td align="center" width="25%"><a href="frontend/public/showcase/brand.mp4"><img src="frontend/public/showcase/brand.jpg" alt="Brand announcement" width="200"/></a></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Product welcome</b><br/>English (US) · 11 s</td>
+    <td align="center"><b>Lesson intro</b><br/>English (UK) · 11 s</td>
+    <td align="center"><b>Creator update</b><br/>Spanish · 11 s</td>
+    <td align="center"><b>Brand announcement</b><br/>German · 13 s</td>
+  </tr>
+</table>
+
+Rendered by this repository's live engine (`wav2lip_stream` with GFPGAN mouth restoration) on a CPU. The portraits are generated images, not real people. The same clips play with sound on the [web page](https://avatar-renderer-mcp.vercel.app/); to render them again, run `make web-showcase`.
+
+---
+
 ## Why Avatar Renderer MCP?
 
 | | Traditional Video | Stock Avatars | **Avatar Renderer MCP** |
@@ -90,9 +113,9 @@ Pick a lip-sync engine per request (or `auto`); strict tiers never silently down
 
 - **In-process (ZeroGPU / CPU)** — run on the preview Space:
   - `simple` — static portrait + audio (no lip-sync; preview only)
-  - `wav2lip_fast` — full-face Wav2Lip + per-frame GFPGAN (the faithful dev-v0.1.25 path); default for `standard`/`high_quality`
-  - `wav2lip_raw` — full-face Wav2Lip without restoration
-  - `wav2lip_band` — mouth-band blend on a GFPGAN'd static base (anti-flicker)
+  - `wav2lip_fast` — Wav2Lip mouth blended into the portrait + per-frame GFPGAN; default for `standard`/`high_quality`
+  - `wav2lip_raw` — Wav2Lip mouth blended into the portrait, without restoration
+  - `wav2lip_band` — mouth region composited on a GFPGAN'd static base (anti-flicker)
   - `fullface` — adds subtle head motion + blink (static background)
 - **Premium pipeline (GPU build / Colab)** — diffusion / latent lip-sync:
   `diff2lip`, `musetalk`, `latentsync`. Run them on a real GPU with the notebook below.
@@ -112,6 +135,28 @@ See [`COLAB_SETUP.md`](COLAB_SETUP.md).
 > **Status:** `diff2lip`/`musetalk` now run end-to-end on a Colab T4 (FOMM motion →
 > lip-sync → GFPGAN, no crashes); their mouth-motion compositing is still being
 > finished. The Wav2Lip-family engines are the recommended, verified path today.
+
+---
+
+## Live avatar — talk to it (new in 0.2.0)
+
+A conversation mode next to the offline renderer: you speak, the avatar listens,
+answers in a voice with moving lips, and can be interrupted.
+
+```bash
+pip install -r requirements-live.txt
+python -m app.live.server --port 8765      # open http://127.0.0.1:8765/live
+python scripts/live_demo.py                # or record one conversation turn to an mp4
+python scripts/edge_lab.py                 # measure mouth edges: engines and recordings side by side
+```
+
+Turn-taking with barge-in, sentence-by-sentence replies, head motion and
+expression that follow what each sentence says, breathing, blinks, and per-turn
+latency figures are in. The mouth is still the Wav2Lip model, with an optional
+restoration pass for crisp lips (`LIVE_RESTORE`, real time only on a GPU);
+SoulX-FlashHead and Ditto are being compared on a GPU before one of them
+becomes the live engine. Design, measurements and limits:
+[`docs/LIVE_AVATAR.md`](docs/LIVE_AVATAR.md).
 
 ---
 
@@ -221,13 +266,13 @@ helm upgrade --install avatar-renderer ./charts/avatar-renderer
 
 ## Frontend
 
-A modern **Next.js** web UI is included for browser-based access:
+A **Next.js** page is included: the examples above, a three-step form to make your own video, and nothing to install for the visitor.
 
 ```bash
 cd frontend && npm install && npm run dev
 ```
 
-Deploy to **Vercel** with one command. Point it at your GPU backend.
+Deploy `frontend/` to **Vercel**; rendering stays on the Hugging Face Space or your own GPU backend. Details in [frontend/README.md](frontend/README.md).
 
 ---
 
@@ -252,6 +297,7 @@ your own environment.
 
 | Document | Description |
 |---|---|
+| [LIVE_AVATAR.md](docs/LIVE_AVATAR.md) | Live conversation mode — design, how to run it, measured latency, what is missing |
 | [ENHANCEMENTS.md](docs/ENHANCEMENTS.md) | All 10 enhancement modules — usage, API, and custom extensions |
 | [QUALITY_MODES.md](docs/QUALITY_MODES.md) | Rendering modes comparison and configuration |
 | [SETUP_GUIDE.md](docs/SETUP_GUIDE.md) | Detailed installation and setup instructions |

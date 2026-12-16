@@ -9,7 +9,7 @@
 
 [project]
 name = "avatar-renderer-mcp"
-version = "0.1.1"
+version = "0.2.0"
 description = "Production-ready avatar renderer with FOMM, Diff2Lip, and Wav2Lip pipeline featuring MCP STDIO integration for AI-agent communication"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -199,7 +199,7 @@ include-package-data = true
 include = ["app*"]
 
 [tool.setuptools.package-data]
-app = ["*.json", "*.md"]
+app = ["*.json", "*.md", "live/static/*.html"]
 "*" = ["mcp-tool.json"]
 
 # Black - Code Formatting

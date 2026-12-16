@@ -728,3 +728,117 @@ class TestPipelineEdgeCases:
         assert hasattr(mod, "MPI")
         assert mod.MPI.COMM_WORLD.Get_rank() == 0
         assert mod.MPI.COMM_WORLD.Get_size() == 1
+
+
+# ---------------------------------------------------------------------------
+# Test: strict production contract inside render_pipeline
+# ---------------------------------------------------------------------------
+
+class TestStrictContract:
+    """Strict tiers must raise instead of substituting a lower engine; soft
+    tiers may degrade but must say so in the report."""
+
+    @pytest.fixture
+    def stubs(self, tmp_workspace):
+        """Patch every external stage. `wav2lip_ok` toggles whether the Wav2Lip
+        stub produces a video or (like the real one on failure) returns its
+        input frames untouched."""
+        state = {"wav2lip_ok": True, "wav2lip_calls": 0, "encode": []}
+
+        def fomm(face_img, audio_wav, ref_video, tmp_dir):
+            frames = tmp_dir / "fomm_frames"
+            frames.mkdir(parents=True, exist_ok=True)
+            (frames / "0000.png").write_bytes(b"\x89PNG" + b"\x00" * 50)
+            return frames
+
+        def wav2lip(frames_dir, audio_wav, tmp_dir):
+            state["wav2lip_calls"] += 1
+            if not state["wav2lip_ok"]:
+                return frames_dir
+            out = tmp_dir / "wav2lip_out.mp4"
+            out.write_bytes(b"\x00\x00\x00\x1cftyp" + b"\x00" * 100)
+            return out
+
+        def remux(video_in, audio_in, out_mp4, **kw):
+            state["encode"].append(("remux", kw))
+            out_mp4.write_bytes(b"\x00" * 16)
+
+        def encode(frames_dir, audio_wav, out_mp4, fps=25, **kw):
+            state["encode"].append(("encode", kw))
+            Path(out_mp4).write_bytes(b"\x00" * 16)
+
+        with patch("app.pipeline._audio_to_16k_mono"), \
+             patch("app.pipeline.run_fomm", side_effect=fomm), \
+             patch("app.pipeline.run_wav2lip", side_effect=wav2lip), \
+             patch("app.pipeline._remux_video_with_audio", side_effect=remux), \
+             patch("app.pipeline.encode_mp4", side_effect=encode), \
+             patch("app.pipeline._verify_has_audio", return_value=True), \
+             patch("app.pipeline.GFPGAN_CKPT") as gfpgan, \
+             patch("app.pipeline.torch.cuda.is_available", return_value=False):
+            gfpgan.exists.return_value = False
+            yield state
+
+    def _render(self, ws, **kw):
+        from app.pipeline import render_pipeline
+
+        return render_pipeline(face_image=ws["face"], audio=ws["audio"], out_path=ws["output"], **kw)
+
+    def test_soft_tier_records_wav2lip_downgrade(self, stubs, tmp_workspace):
+        report = {}
+        self._render(tmp_workspace, quality_mode="high_quality", report=report)
+        assert report["lip_sync"] == "wav2lip" and report["motion"] == "fomm"
+        assert any("Wav2Lip used instead" in d for d in report["degraded"])
+
+    def test_strict_refuses_wav2lip_stand_in(self, stubs, tmp_workspace):
+        with pytest.raises(RuntimeError, match=r"\[strict\].*Wav2Lip used instead"):
+            self._render(tmp_workspace, quality_mode="high_quality", strict=True)
+        assert stubs["wav2lip_calls"] == 0
+
+    def test_strict_refuses_output_without_lipsync(self, stubs, tmp_workspace):
+        stubs["wav2lip_ok"] = False
+        with pytest.raises(RuntimeError, match="NO lip-sync"):
+            self._render(tmp_workspace, force_wav2lip=True, strict=True)
+
+    def test_soft_tier_reports_missing_lipsync(self, stubs, tmp_workspace):
+        stubs["wav2lip_ok"] = False
+        report = {}
+        self._render(tmp_workspace, force_wav2lip=True, report=report)
+        assert report["lip_sync"] is None
+        assert any("NO lip-sync" in d for d in report["degraded"])
+
+    def test_strict_pinned_engine_must_run(self, stubs, tmp_workspace):
+        # LatentSync is registered but unavailable here (no repo/weights).
+        with pytest.raises(RuntimeError, match="latentsync"):
+            self._render(tmp_workspace, quality_mode="high_quality", strict=True,
+                         enhancements=["latentsync_lipsync"], lip_sync_engine="latentsync")
+        assert stubs["wav2lip_calls"] == 0
+
+    def test_soft_pinned_engine_failure_is_reported(self, stubs, tmp_workspace):
+        report = {}
+        self._render(tmp_workspace, quality_mode="high_quality", report=report,
+                     enhancements=["latentsync_lipsync"], lip_sync_engine="latentsync")
+        assert report["lip_sync"] == "wav2lip"
+        assert any("latentsync" in d for d in report["degraded"])
+
+    def test_real_time_wav2lip_is_not_a_downgrade(self, stubs, tmp_workspace):
+        report = {}
+        self._render(tmp_workspace, quality_mode="real_time", report=report)
+        assert report["lip_sync"] == "wav2lip" and report["degraded"] == []
+
+    def test_strict_explicit_wav2lip_is_allowed(self, stubs, tmp_workspace):
+        report = {}
+        self._render(tmp_workspace, force_wav2lip=True, strict=True, report=report)
+        assert report["lip_sync"] == "wav2lip" and report["degraded"] == []
+
+    def test_tier_config_reaches_final_encode(self, stubs, tmp_workspace):
+        from app.modes import get_render_config
+
+        self._render(tmp_workspace, force_wav2lip=True, config=get_render_config("premium"))
+        kind, kw = stubs["encode"][-1]
+        args = kw["video_args"]
+        assert kind == "remux"
+        assert args[args.index("-crf") + 1] == "16" and args[args.index("-r") + 1] == "30"
+
+    def test_legacy_call_keeps_legacy_encode(self, stubs, tmp_workspace):
+        self._render(tmp_workspace, force_wav2lip=True)
+        assert stubs["encode"][-1] == ("remux", {})

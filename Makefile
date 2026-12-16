@@ -506,6 +506,12 @@ web-demo: install ## Generate/update the Vercel homepage demo video asset
         printf "$(YELLOW)      Or run: make web-demo WEB_DEMO_DEPLOY=1$(RESET)\n"; \
     fi
 
+.PHONY: web-showcase
+web-showcase: install ## Render the example clips shown on the Vercel page (frontend/public/showcase)
+	@printf "$(BOLD)$(BLUE)Rendering the page's example clips...$(RESET)\n"
+	@$(VENV_BIN)/python scripts/web_showcase.py
+	@printf "$(YELLOW)Next: commit frontend/public/showcase and frontend/lib/showcase.json, then deploy frontend/.$(RESET)\n"
+
 .PHONY: gui
 gui: install ## Start Backend (8000) + TTS (4123) + Desktop GUI
 	@printf "$(BOLD)$(BLUE)Starting Avatar Renderer GUI (Full Stack)...$(RESET)\n\n"

@@ -40,6 +40,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, Optional
 
+from .modes import is_strict
 from .pipeline import render_pipeline
 
 # ───────────────────────  optional Kafka progress  ───────────────────────── #
@@ -112,6 +113,9 @@ def _worker_loop() -> None:
                 out_path=job["out_path"],
                 enhancements=job.get("enhancements"),
                 transcript=job.get("transcript"),
+                # Strict tiers (high_quality/premium/cinematic) raise instead of
+                # silently substituting Wav2Lip or delivering without lip-sync.
+                strict=is_strict(quality_mode),
             )
             _emit_progress(job_id, "finished", {"output": result_path, "qualityMode": quality_mode})
             job["on_done"](

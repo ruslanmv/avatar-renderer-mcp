@@ -1,6 +1,6 @@
 {
   "name": "avatar_renderer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Generate a lip‑synced avatar video from a still photo and audio file",
   "command": "/app/.venv/bin/python",
   "args": [

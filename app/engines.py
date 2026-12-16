@@ -46,6 +46,12 @@ class Engine:
         except Exception:
             return False
 
+    def run(self, *, face_image: str, audio: str, out_path: str, **opts) -> str:
+        """Run the engine. `opts` carry the production contract down to the
+        renderer: strict (never substitute silently), config (tier RenderConfig
+        → final encode), report (dict filled with what actually ran)."""
+        return self._run(face_image=face_image, audio=audio, out_path=out_path, **opts)
+
     @property
     def commercial_ok(self):
         return license_info(self.name).get("commercial_ok")
@@ -93,18 +99,18 @@ def _fomm_ok() -> bool:
 
 # ── run adapters (delegate to existing renderers) ────────────────────────────
 def _run_method(method: str):
-    def _fn(*, face_image: str, audio: str, out_path: str) -> str:
+    def _fn(*, face_image: str, audio: str, out_path: str, **opts) -> str:
         from .render import render_method
-        return render_method(method, face_image=face_image, audio=audio, out_path=out_path)
+        return render_method(method, face_image=face_image, audio=audio, out_path=out_path, **opts)
     return _fn
 
 
 def _run_pipeline(engine: str):
-    def _fn(*, face_image: str, audio: str, out_path: str) -> str:
+    def _fn(*, face_image: str, audio: str, out_path: str, **opts) -> str:
         from .render import render_method
         # render_method maps musetalk/latentsync/diff2lip/wav2lip_pipeline → render_pipeline
         m = {"wav2lip": "wav2lip_pipeline"}.get(engine, engine)
-        return render_method(m, face_image=face_image, audio=audio, out_path=out_path)
+        return render_method(m, face_image=face_image, audio=audio, out_path=out_path, **opts)
     return _fn
 
 
@@ -139,17 +145,17 @@ registry.register(Engine(
 ))
 registry.register(Engine(
     "wav2lip_fast", "inproc", False, True,
-    "In-process Wav2Lip (full-face, dev-v0.1.25) + GFPGAN. ZeroGPU preview default.",
+    "In-process Wav2Lip (mouth-region blend) + per-frame GFPGAN. ZeroGPU preview default.",
     _run_method("wav2lip_gfpgan"), _torch_ok,
 ))
 registry.register(Engine(
     "wav2lip_raw", "inproc", False, True,
-    "In-process Wav2Lip (full-face, dev-v0.1.25), no GFPGAN restore (raw model).",
+    "In-process Wav2Lip (mouth-region blend), no GFPGAN restore (raw model mouth).",
     _run_method("wav2lip"), _torch_ok,
 ))
 registry.register(Engine(
     "wav2lip_band", "inproc", False, True,
-    "In-process Wav2Lip mouth-band blend on a GFPGAN'd static base (anti-flicker).",
+    "In-process Wav2Lip mouth-region blend on a GFPGAN'd static base (anti-flicker).",
     _run_method("wav2lip_band"), _torch_ok,
 ))
 registry.register(Engine(

@@ -28,10 +28,10 @@ INTRO = (
     "All variants generated from the **same portrait + same text** with the "
     "production `orchestrate()` pipeline. Samples hosted on the "
     "[comparison dataset](https://huggingface.co/datasets/{ds}).\n\n"
-    "The Wav2Lip engine is the **faithful dev-v0.1.25 full-face pipeline**: the whole\n"
-    "predicted face crop is pasted back each frame and restored with GFPGAN per-frame\n"
-    "(no mouth-only blend) — the most natural mouth. The `wav2lip_band` column is the\n"
-    "alternative anti-flicker compositing (mouth band on a static base)."
+    "The Wav2Lip engines run the model on a tight face crop and blend **only the mouth\n"
+    "region** back into the portrait through a feathered mask, then restore each frame\n"
+    "with GFPGAN. The `wav2lip_band` column is the alternative anti-flicker compositing\n"
+    "(mouth region on a static GFPGAN'd base)."
 )
 
 

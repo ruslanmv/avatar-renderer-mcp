@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live avatar</title>
+<style>
+  :root { --bg:#0f1115; --panel:#181b22; --line:#2a2f3a; --text:#e8eaf0; --dim:#9aa3b2; --accent:#5b9dff; --ok:#3ecf8e; --warn:#f5b84b; --bad:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:1080px; margin:0 auto; padding:20px; display:grid; grid-template-columns:minmax(280px, 512px) 1fr; gap:20px; }
+  @media (max-width:820px) { main { grid-template-columns:1fr; } }
+  .stage { position:relative; background:#000; border-radius:14px; overflow:hidden; aspect-ratio:1/1; border:1px solid var(--line); }
+  canvas, .stage img { width:100%; height:100%; object-fit:cover; display:block; }
+  .stage img { position:absolute; inset:0; }
+  .pill { position:absolute; left:12px; top:12px; padding:4px 12px; border-radius:999px; font-size:13px; background:rgba(0,0,0,.6); border:1px solid var(--line); }
+  .pill::before { content:""; display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:7px; background:var(--dim); vertical-align:1px; }
+  .pill[data-s=listening]::before { background:var(--ok); }
+  .pill[data-s=hearing]::before { background:var(--ok); box-shadow:0 0 0 4px rgba(62,207,142,.25); }
+  .pill[data-s=thinking]::before { background:var(--warn); }
+  .pill[data-s=speaking]::before { background:var(--accent); }
+  .side { display:flex; flex-direction:column; gap:12px; min-height:0; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  button, select, input[type=text], input[type=password] { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:9px; padding:8px 12px; }
+  button { cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#06101f; font-weight:600; }
+  button:disabled { opacity:.45; cursor:default; }
+  #log { flex:1; min-height:260px; max-height:56vh; overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:12px; }
+  .msg { margin:0 0 10px; }
+  .msg b { display:block; font-size:12px; color:var(--dim); font-weight:600; letter-spacing:.02em; }
+  .msg.note { color:var(--dim); font-size:13px; }
+  .msg.err { color:var(--bad); }
+  #say { flex:1; min-width:160px; }
+  small { color:var(--dim); }
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <div class="stage">
+      <img id="still" alt="">
+      <canvas id="view" width="512" height="512"></canvas>
+      <div class="pill" id="pill" data-s="off">not connected</div>
+    </div>
+    <p><small id="engine"></small></p>
+  </div>
+  <div class="side">
+    <div class="row">
+      <select id="portrait" aria-label="Portrait"></select>
+      <input id="token" type="password" placeholder="access token" hidden>
+      <button id="start" class="primary">Start talking</button>
+      <button id="mute" disabled>Mute mic</button>
+      <button id="stop" disabled>Interrupt</button>
+    </div>
+    <div id="log" aria-live="polite"></div>
+    <form class="row" id="form">
+      <input id="say" type="text" placeholder="…or type a message" autocomplete="off" disabled>
+      <button id="send" disabled>Send</button>
+    </form>
+    <small>Use headphones if the avatar hears itself. The microphone needs https or localhost.</small>
+  </div>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const OUT_RATE = 24000, PER_FRAME = 960;
+const BASE = location.pathname.replace(/\/live\/?$/, "");     // works behind a path prefix too
+
+// Microphone → 16 kHz int16, 40 ms pieces. Sends silence when there is no microphone,
+// because the server uses the incoming audio as its clock.
+const CAPTURE = `
+class Capture extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.ratio = sampleRate / 16000; this.pos = 0; this.acc = 0; this.n = 0;
+    this.out = new Int16Array(640); this.fill = 0; this.muted = false;
+    this.port.onmessage = e => { this.muted = !!e.data.muted; };
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    const len = ch ? ch.length : 128;
+    for (let i = 0; i < len; i++) {
+      this.acc += (ch && !this.muted) ? ch[i] : 0; this.n++;
+      this.pos += 1;
+      if (this.pos >= this.ratio) {
+        this.pos -= this.ratio;
+        const v = Math.max(-1, Math.min(1, this.acc / this.n));
+        this.out[this.fill++] = v * 32767; this.acc = 0; this.n = 0;
+        if (this.fill === 640) { this.port.postMessage(this.out.buffer.slice(0)); this.fill = 0; }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('capture', Capture);`;
+
+// 24 kHz voice → speakers through a small jitter buffer. It reports how many samples
+// it has played; the page shows video frame k when sample k*960 is playing, so the
+// lips are locked to the audio clock.
+const PLAYER = `
+class Player extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.cap = ${OUT_RATE} * 4; this.buf = new Float32Array(this.cap);
+    this.w = 0; this.r = 0; this.step = ${OUT_RATE} / sampleRate;
+    this.target = ${OUT_RATE} * 0.12; this.limit = ${OUT_RATE} * 0.7; this.playing = false; this.tick = 0;
+    this.port.onmessage = e => {
+      const a = e.data;
+      for (let i = 0; i < a.length; i++) { this.buf[this.w % this.cap] = a[i]; this.w++; }
+      if (this.w - this.r > this.limit) this.r = this.w - this.target;      // fell behind: skip ahead
+    };
+  }
+  process(_, outputs) {
+    const out = outputs[0][0];
+    if (!this.playing && this.w - this.r >= this.target) this.playing = true;
+    for (let i = 0; i < out.length; i++) {
+      if (!this.playing || this.w - this.r < 2) { out[i] = 0; this.playing = false; continue; }
+      const k = Math.floor(this.r), f = this.r - k;
+      out[i] = this.buf[k % this.cap] * (1 - f) + this.buf[(k + 1) % this.cap] * f;
+      this.r += this.step;
+    }
+    if (++this.tick % 4 === 0) this.port.postMessage(Math.floor(this.r));
+    return true;
+  }
+}
+registerProcessor('player', Player);`;
+
+let ws = null, ctx = null, capture = null, player = null, mic = null;
+let frames = [], received = 0, played = 0, muted = false, avatarLine = null;
+const view = $("view"), g = view.getContext("2d");
+
+function line(who, text, cls) {
+  const p = document.createElement("p"); p.className = "msg" + (cls ? " " + cls : "");
+  if (who) { const b = document.createElement("b"); b.textContent = who; p.appendChild(b); }
+  const s = document.createElement("span"); s.textContent = text; p.appendChild(s);
+  $("log").appendChild(p); $("log").scrollTop = $("log").scrollHeight;
+  return s;
+}
+function pill(state, label) { $("pill").dataset.s = state; $("pill").textContent = label || state; }
+const secs = ms => (ms == null ? "–" : (ms / 1000).toFixed(1) + " s");
+
+async function loadConfig() {
+  try {
+    const cfg = await (await fetch(BASE + "/live/config")).json();
+    for (const n of cfg.portraits) { const o = document.createElement("option"); o.value = o.textContent = n; $("portrait").appendChild(o); }
+    if (cfg.default_portrait) $("portrait").value = cfg.default_portrait;
+    $("token").hidden = !cfg.auth_required;
+    $("token").value = new URLSearchParams(location.search).get("token") || "";
+    showStill();
+    const e = cfg.engines.find(x => x.name === cfg.default_engine);
+    if (!e) line("", "No live avatar engine is available on this server.", "err");
+  } catch (err) { line("", "Could not load the configuration: " + err, "err"); }
+}
+function showStill() { if ($("portrait").value) { $("still").src = BASE + "/live/portraits/" + encodeURIComponent($("portrait").value); $("still").hidden = false; } }
+$("portrait").onchange = () => { if (!ws) showStill(); };
+
+async function start() {
+  $("start").disabled = true;
+  ctx = new AudioContext({ latencyHint: "interactive" });
+  const url = code => URL.createObjectURL(new Blob([code], { type: "application/javascript" }));
+  await ctx.audioWorklet.addModule(url(CAPTURE));
+  await ctx.audioWorklet.addModule(url(PLAYER));
+  capture = new AudioWorkletNode(ctx, "capture", { numberOfInputs: 1, numberOfOutputs: 1 });
+  player = new AudioWorkletNode(ctx, "player", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] });
+  const quiet = ctx.createGain(); quiet.gain.value = 0;
+  capture.connect(quiet).connect(ctx.destination);          // keeps the capture node running
+  player.connect(ctx.destination);
+  player.port.onmessage = e => { played = e.data; };
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    ctx.createMediaStreamSource(mic).connect(capture);
+    $("mute").disabled = false;
+  } catch (err) {
+    line("", "No microphone (" + err.name + "). You can still type.", "note");
+  }
+
+  const q = new URLSearchParams({ portrait: $("portrait").value });
+  if ($("token").value) q.set("token", $("token").value);
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + BASE + "/live/ws?" + q);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => { capture.port.onmessage = e => { if (ws && ws.readyState === 1) ws.send(e.data); }; };
+  ws.onmessage = onMessage;
+  ws.onclose = e => { if (ws) { line("", "Disconnected" + (e.reason ? ": " + e.reason : "."), "note"); shutdown(); } };
+  pill("thinking", "connecting…");
+  requestAnimationFrame(draw);
+}
+
+function onMessage(e) {
+  if (typeof e.data === "string") return onEvent(JSON.parse(e.data));
+  const dv = new DataView(e.data);
+  if (dv.getUint8(0) !== 1) return;
+  const n = dv.getUint32(1, true), index = received++;
+  const pcm = new Int16Array(e.data.slice(5 + n));
+  const audio = new Float32Array(PER_FRAME);
+  for (let i = 0; i < Math.min(pcm.length, PER_FRAME); i++) audio[i] = pcm[i] / 32768;
+  player.port.postMessage(audio);
+  createImageBitmap(new Blob([new Uint8Array(e.data, 5, n)], { type: "image/jpeg" })).then(bmp => {
+    frames.push({ index, bmp });
+    if (frames.length > 1 && frames[frames.length - 2].index > index) frames.sort((a, b) => a.index - b.index);
+  });
+}
+
+function draw() {
+  if (!ws) return;
+  const now = Math.floor(played / PER_FRAME);
+  while (frames.length > 1 && frames[1].index <= now) frames.shift().bmp.close();
+  if (frames.length && frames[0].index <= now) {
+    const b = frames[0].bmp;
+    if (view.width !== b.width || view.height !== b.height) { view.width = b.width; view.height = b.height; }
+    g.drawImage(b, 0, 0);
+    $("still").hidden = true;
+  }
+  requestAnimationFrame(draw);
+}
+
+function onEvent(ev) {
+  switch (ev.type) {
+    case "loading": pill("thinking", "loading the avatar…"); break;
+    case "ready":
+      pill("listening");
+      $("engine").textContent = ev.engine.name + " · " + ev.engine.license + (ev.engine.commercial_ok === true ? "" : " · not for commercial use");
+      (ev.notes || []).forEach(n => line("", n, "note"));
+      $("say").disabled = $("send").disabled = $("stop").disabled = false;
+      break;
+    case "state": pill(ev.state); if (ev.state === "listening") avatarLine = null; break;
+    case "user_speaking": pill("hearing", "listening…"); break;
+    case "transcript": if (ev.text) line("You", ev.text); break;
+    case "say":
+      if (!avatarLine) avatarLine = line("Avatar", "");
+      avatarLine.textContent += (avatarLine.textContent ? " " : "") + ev.text;
+      break;
+    case "barge_in": line("", "(interrupted)", "note"); break;
+    case "turn":
+      if (ev.frames) line("", "answered in " + secs((ev.response_ms || 0) + (ev.end_of_turn_wait_ms || 0)) +
+        " (speech recognition " + secs(ev.asr_ms) + ", first word of the reply " + secs(ev.llm_first_token_ms) +
+        ", voice " + secs(ev.tts_first_audio_ms) + ") · engine " + (ev.engine_speed || "–") + "× real time" +
+        (ev.underruns ? " · " + ev.underruns + " stalled frames" : ""), "note");
+      break;
+    case "error": line("", ev.message, "err"); break;
+  }
+}
+
+function shutdown() {
+  const s = ws; ws = null;
+  if (s && s.readyState <= 1) s.close();
+  if (mic) mic.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close();
+  frames.forEach(f => f.bmp.close());
+  frames = []; received = 0; played = 0; mic = ctx = capture = player = null; avatarLine = null;
+  pill("off", "not connected");
+  $("start").disabled = false; $("start").textContent = "Start talking";
+  $("mute").disabled = $("stop").disabled = $("say").disabled = $("send").disabled = true;
+}
+
+$("start").onclick = () => start().catch(err => { line("", String(err), "err"); shutdown(); });
+$("mute").onclick = () => { muted = !muted; capture.port.postMessage({ muted }); $("mute").textContent = muted ? "Unmute mic" : "Mute mic"; };
+$("stop").onclick = () => { if (ws) ws.send(JSON.stringify({ type: "interrupt" })); };
+$("form").onsubmit = e => {
+  e.preventDefault();
+  const text = $("say").value.trim();
+  if (!text || !ws) return;
+  ws.send(JSON.stringify({ type: "text", text }));      // the server echoes it back as a transcript
+  $("say").value = "";
+};
+loadConfig();
+</script>
+</body>
+</html>

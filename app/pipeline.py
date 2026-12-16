@@ -165,10 +165,13 @@ def _make_silent_video_from_frames(frames_dir: Path, out_mp4: Path, fps: int = 2
     subprocess.check_call(cmd)
 
 
-def _remux_video_with_audio(video_in: Path, audio_in: Path, out_mp4: Path) -> None:
+def _remux_video_with_audio(
+    video_in: Path, audio_in: Path, out_mp4: Path, video_args: Optional[List[str]] = None
+) -> None:
     """
     ALWAYS remux final output to guarantee audio exists.
-    Keeps video stream as-is and encodes audio to AAC.
+    Keeps video stream as-is (or re-encodes it with `video_args` — the tier's
+    resolution/fps/crf — when given) and encodes audio to AAC.
     Audio duration is preserved (not truncated to video length).
     """
     cmd = [
@@ -177,7 +180,7 @@ def _remux_video_with_audio(video_in: Path, audio_in: Path, out_mp4: Path) -> No
         "-i", str(audio_in),
         "-map", "0:v:0",
         "-map", "1:a:0",
-        "-c:v", "copy",
+        *(video_args or ["-c:v", "copy"]),
         "-c:a", "aac",
         "-b:a", "192k",
         "-movflags", "+faststart",
@@ -588,10 +591,16 @@ def enhance_with_gfpgan(frames_or_video: Any, tmp_dir: Path) -> Path:
 # Final encode (frames + audio)
 # --------------------------------------------------------------------------- #
 
-def encode_mp4(frames_dir: Path, audio_wav: str, out_mp4: str, fps: int = 25) -> None:
+def encode_mp4(
+    frames_dir: Path, audio_wav: str, out_mp4: str, fps: int = 25,
+    video_args: Optional[List[str]] = None,
+) -> None:
     """
     Encode frames to MP4 with audio.
     Audio duration is preserved (video extends last frame if needed).
+
+    `fps` is the rate the frames were GENERATED at. `video_args` are the ffmpeg
+    output args for the tier (app.modes.video_encode_args); None = legacy encode.
     """
     if not _ffmpeg_binary_available():
         raise RuntimeError("ffmpeg not found on PATH")
@@ -607,10 +616,7 @@ def encode_mp4(frames_dir: Path, audio_wav: str, out_mp4: str, fps: int = 25) ->
         "-r", str(fps),
         "-i", f"{frames_dir}/%04d.png",
         "-i", audio_wav,
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "23",
-        "-pix_fmt", "yuv420p",
+        *(video_args or ["-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p"]),
         "-c:a", "aac",
         "-b:a", "192k",
         "-movflags", "+faststart",
@@ -634,9 +640,27 @@ def render_pipeline(
     force_wav2lip: bool = False,
     enhancements: Optional[List[str]] = None,
     transcript: Optional[str] = None,
+    strict: bool = False,
+    lip_sync_engine: Optional[str] = None,
+    config: Any = None,
+    report: Optional[dict] = None,
 ) -> str:
     """
     FOMM -> (Diff2Lip or Wav2Lip) -> optional GFPGAN -> optional enhancements -> final mp4
+
+    Production contract (strict tiers):
+        strict: if True, NOTHING is substituted silently. A requested motion
+            driver or lip-sync engine that is unavailable or fails raises, Wav2Lip
+            is never used as a stand-in, and frames without lip-sync are never
+            delivered. If False (default, legacy behaviour) the pipeline degrades
+            as before, but every substitution is recorded in `report["degraded"]`.
+        lip_sync_engine: pin the lip-sync engine ("musetalk" | "latentsync" |
+            "diff2lip" | "wav2lip"). Under strict, only that engine may produce
+            the mouth. None = best available (MuseTalk/LatentSync → Diff2Lip).
+        config: the tier's RenderConfig (app.modes); its resolution/fps/crf are
+            applied in the final encode. None = legacy encode settings.
+        report: optional dict filled with what actually ran (motion, lip_sync,
+            face_restore, degraded, enhancements) for the quality report.
 
     Args:
         face_image: Path to portrait image
@@ -661,6 +685,34 @@ def render_pipeline(
         raise FileNotFoundError(f"Face image not found: {face_image}")
     if not Path(audio).exists():
         raise FileNotFoundError(f"Audio file not found: {audio}")
+
+    # What actually ran — surfaced to the caller so provenance is truthful.
+    rep: dict = report if report is not None else {}
+    rep.update({"strict": strict, "motion": None, "lip_sync": None, "face_restore": None})
+    rep.setdefault("degraded", [])
+
+    def _degrade(msg: str) -> None:
+        """A substitution/skip that lowers quality: fatal under strict, else recorded."""
+        if strict:
+            raise RuntimeError(f"[strict] {msg}")
+        log.warning("[pipeline] DEGRADED: %s", msg)
+        rep["degraded"].append(msg)
+
+    def _requested(stage: str) -> List[str]:
+        """Enabled enhancement names registered for a pipeline stage."""
+        if not enabled_enhancements:
+            return []
+        from .enhancements import registry as _reg
+        return sorted(n for n in enabled_enhancements
+                      if _reg.get(n) is not None and _reg.get(n).stage == stage)
+
+    pinned = (lip_sync_engine or "").strip().lower() or None
+    if force_wav2lip:
+        pinned = "wav2lip"
+    video_args = None
+    if config is not None:
+        from .modes import video_encode_args
+        video_args = video_encode_args(config)
 
     # ─────────────────────────────────────────────────────────────────────────
     # Enhancement setup (additive — only runs if enhancements are requested)
@@ -705,14 +757,19 @@ def render_pipeline(
                 log.info(f"[pipeline] Detected emotion: {enhancement_ctx.detected_emotion}")
 
         except ImportError:
-            log.warning("[pipeline] Enhancement modules not available; running core pipeline only.")
             enhancement_ctx = None
+            _degrade(f"enhancement modules not available; requested {sorted(enhancements)} were not applied")
+
+    def _enh_error(name: str) -> str:
+        logs = enhancement_ctx.enhancement_logs if enhancement_ctx else {}
+        return logs.get(name, "not available (repo or weights missing)")
 
     # ─────────────────────────────────────────────────────────────────────────
     # Motion driver enhancements (Hallo3, InsTaG, LivePortrait — if requested)
     # ─────────────────────────────────────────────────────────────────────────
     motion_driver_handled = False
     fomm_frames: Path
+    motion_requested = _requested("motion_driver") if enhancement_ctx else []
 
     if enhancement_ctx and enabled_enhancements:
         try:
@@ -729,28 +786,50 @@ def render_pipeline(
                 motion_driver_handled = True
                 log.info(f"[pipeline] Motion driver enhancement produced video: {enhancement_ctx.video_path}")
         except Exception as e:
-            log.warning(f"[pipeline] Motion driver enhancement failed: {e}. Falling back to FOMM.")
+            log.warning(f"[pipeline] Motion driver enhancement failed: {e}.")
+
+    if motion_requested and not motion_driver_handled:
+        _degrade(
+            "motion driver(s) %s produced no output (%s); FOMM used instead"
+            % (motion_requested, "; ".join(f"{n}: {_enh_error(n)}" for n in motion_requested))
+        )
 
     # Core FOMM (original — only if no motion driver enhancement took over)
-    if not motion_driver_handled:
+    if motion_driver_handled:
+        applied = [n for n in enhancement_ctx.applied_enhancements if n in motion_requested]
+        rep["motion"] = applied[-1] if applied else "motion_driver"
+    else:
         fomm_audio = tmp / "fomm_audio_16k_mono_pcm.wav"
         _audio_to_16k_mono(audio, str(fomm_audio))
         fomm_frames = run_fomm(face_image, str(fomm_audio), reference_video, tmp)
+        rep["motion"] = "fomm"
 
     # ✅ ALWAYS use original high-quality audio for final output
     final_audio = audio
 
     lip_result: Path
 
+    def _wav2lip() -> Path:
+        """Run Wav2Lip. It returns its input frames untouched when the repo is
+        missing or inference fails — i.e. a video with NO lip-sync at all."""
+        res = run_wav2lip(fomm_frames, audio, tmp)
+        if Path(res) == Path(fomm_frames):
+            _degrade("Wav2Lip unavailable or failed — the output has NO lip-sync")
+        else:
+            rep["lip_sync"] = "wav2lip"
+        return res
+
     # If motion driver produced a complete video, skip lip-sync
     if motion_driver_handled and enhancement_ctx and enhancement_ctx.video_path:
         lip_result = enhancement_ctx.video_path
+        rep["lip_sync"] = rep["motion"]
     elif force_wav2lip:
         log.info("[pipeline] Wav2Lip forced via --wav2lip flag")
-        lip_result = run_wav2lip(fomm_frames, audio, tmp)
+        lip_result = _wav2lip()
     else:
         # ─── Check if lip-sync enhancements want to handle this ───
         lip_sync_handled = False
+        lip_requested = _requested("lip_sync") if enhancement_ctx else []
         if enhancement_ctx and enabled_enhancements:
             try:
                 from .enhancements import registry as enhancement_registry
@@ -769,22 +848,53 @@ def render_pipeline(
                     lip_result = enhancement_ctx.frames_dir
                     lip_sync_handled = True
             except Exception as e:
-                log.warning(f"[pipeline] Lip-sync enhancement failed: {e}. Using core lip-sync.")
+                log.warning(f"[pipeline] Lip-sync enhancement failed: {e}.")
 
-        # Original lip-sync logic (unchanged fallback)
+        if lip_sync_handled:
+            applied = [n for n in enhancement_ctx.applied_enhancements if n in lip_requested]
+            rep["lip_sync"] = applied[-1].replace("_lipsync", "") if applied else "lip_sync_enhancement"
+
+        # A pinned MuseTalk/LatentSync must be the engine that made the mouth.
+        if pinned in ("musetalk", "latentsync") and rep["lip_sync"] != pinned:
+            lip_sync_handled = False
+            _degrade(
+                f"lip-sync engine '{pinned}' produced no output "
+                f"({_enh_error(pinned + '_lipsync')}); using the core lip-sync instead"
+            )
+        elif lip_requested and not lip_sync_handled:
+            # Unpinned ("best available"): moving on to Diff2Lip stays inside the
+            # premium set, so it is recorded but is not a strict violation.
+            rep.setdefault("notes", []).append(
+                "lip-sync enhancement(s) %s produced no output (%s); trying Diff2Lip"
+                % (lip_requested, "; ".join(f"{n}: {_enh_error(n)}" for n in lip_requested))
+            )
+
+        # Core lip-sync: Diff2Lip, with Wav2Lip only as a recorded downgrade.
         if not lip_sync_handled:
-            want_d2l = (quality_mode in ("high_quality", "auto")) and torch.cuda.is_available()
+            mode_wants_d2l = quality_mode in ("high_quality", "auto")
+            want_d2l = mode_wants_d2l and torch.cuda.is_available()
             d2l_available = _diff2lip_script().exists() and (D2L_PAPER_CKPT.exists() or D2L_LEGACY_CKPT.exists())
 
             if want_d2l and d2l_available:
                 try:
                     lip_result = run_diff2lip(fomm_frames, audio, tmp)
+                    rep["lip_sync"] = "diff2lip"
                     log.info(f"[pipeline] Using original audio for final output (not 16kHz version)")
                 except Exception as e:
-                    log.warning(f"[pipeline] Diff2Lip failed: {e}. Falling back to Wav2Lip.")
-                    lip_result = run_wav2lip(fomm_frames, audio, tmp)
+                    _degrade(f"Diff2Lip failed ({e}); Wav2Lip used instead")
+                    lip_result = _wav2lip()
             else:
-                lip_result = run_wav2lip(fomm_frames, audio, tmp)
+                # Wav2Lip is the intended engine only for modes that do not ask
+                # for Diff2Lip (e.g. real_time) and when nothing better was pinned.
+                if strict or mode_wants_d2l or pinned == "diff2lip":
+                    if not d2l_available:
+                        why = "Diff2Lip repo or checkpoint missing"
+                    elif not mode_wants_d2l:
+                        why = f"quality_mode={quality_mode!r} selects Wav2Lip"
+                    else:
+                        why = "no CUDA device"
+                    _degrade(f"Diff2Lip not used ({why}); Wav2Lip used instead")
+                lip_result = _wav2lip()
 
     final_result: Path = lip_result
 
@@ -802,9 +912,14 @@ def render_pipeline(
             log.info("Applied mouth-artifact cleanup before GFPGAN")
     except Exception as e:
         log.warning("Mouth cleanup skipped: %s", e)
+        rep.setdefault("notes", []).append(f"mouth cleanup skipped: {e}")
 
     if GFPGAN_CKPT.exists():
         final_result = enhance_with_gfpgan(final_result, tmp)
+        if Path(final_result).name == "gfpgan_frames":
+            rep["face_restore"] = "gfpgan"
+        else:
+            rep.setdefault("notes", []).append("GFPGAN checkpoint present but restoration was skipped")
 
     # ─────────────────────────────────────────────────────────────────────────
     # Post-processing enhancements (eye gaze, viseme, gestures — additive)
@@ -833,6 +948,13 @@ def render_pipeline(
                 log.info(f"[pipeline] Applied enhancements: {', '.join(enhancement_ctx.applied_enhancements)}")
         except Exception as e:
             log.warning(f"[pipeline] Post-processing enhancements failed: {e}. Using core result.")
+            rep.setdefault("notes", []).append(f"post-processing enhancements failed: {e}")
+
+    if enhancement_ctx:
+        rep["enhancements_applied"] = list(enhancement_ctx.applied_enhancements)
+        failed = {n: s for n, s in enhancement_ctx.enhancement_logs.items() if str(s).startswith("error")}
+        if failed:
+            rep["enhancements_failed"] = failed
 
     # ─────────────────────────────────────────────────────────────────────────
     # Final encode (unchanged)
@@ -844,14 +966,17 @@ def render_pipeline(
     if final_result.is_file() and final_result.suffix.lower() == ".mp4":
         tmp_remux = tmp / "remux.mp4"
         log.info(f"[pipeline] Remuxing video with original audio: {final_audio}")
-        _remux_video_with_audio(final_result, Path(final_audio), tmp_remux)
+        # Extra kwargs only when a tier config is given (keeps the legacy call shape).
+        _remux_video_with_audio(final_result, Path(final_audio), tmp_remux,
+                                **({"video_args": video_args} if video_args else {}))
         shutil.copy(str(tmp_remux), out_path_abs)
     else:
         log.info(f"[pipeline] Encoding frames with original audio: {final_audio}")
-        encode_mp4(final_result, final_audio, str(out_path_abs), fps=25)
+        encode_mp4(final_result, final_audio, str(out_path_abs), fps=25,
+                   **({"video_args": video_args} if video_args else {}))
 
     if not _verify_has_audio(Path(out_path_abs)):
-        log.warning("[pipeline] ⚠️ WARNING: final output seems to have no audio stream after remux.")
+        _degrade("final output has no audio stream")
     else:
         log.info("[pipeline] ✅ Audio stream verified in final output")
 

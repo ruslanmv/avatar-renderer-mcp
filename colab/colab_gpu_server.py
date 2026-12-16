@@ -17,6 +17,7 @@ Endpoints
   POST /gpu/check                                           → job (nvidia-smi/torch)
   POST /setup                {engines:[musetalk,diff2lip,...]} → job (clone + weights)
   POST /render/sample        {engine,quality_mode,text|use_sample,...} → job
+  POST /bakeoff/run          {candidate,portrait|image_path,clip_id,text|audio_path,...} → job
   GET  /jobs/{id}            status + log tail (+ artifact url when done)
   GET  /jobs                 recent jobs
   GET  /artifact/{name}      download a produced .mp4 (sanitized name)
@@ -24,7 +25,9 @@ Endpoints
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -60,7 +63,16 @@ _QUALITY = {"preview", "real_time", "standard", "high_quality", "premium", "cine
 _KNOWN_ENGINES = {"auto", "simple", "wav2lip_fast", "wav2lip_raw", "wav2lip_band",
                   "fullface", "wav2lip", "diff2lip", "musetalk", "latentsync"}
 _SETUP_ALLOWED = {"musetalk", "diff2lip", "latentsync", "liveportrait",
-                  "emotion", "eye_gaze", "hallo3", "cosyvoice", "viseme", "gesture"}
+                  "emotion", "eye_gaze", "hallo3", "cosyvoice", "viseme", "gesture",
+                  "echomimic3", "flashhead", "flashhead_pro", "ditto"}
+# Bake-off candidates that are NOT production engines (see colab/bakeoff_run.py).
+# Production engines are addressed as "engine:<name>" and checked against
+# _KNOWN_ENGINES.
+_BAKEOFF_MODELS = {"echomimic3_flash", "flashhead_lite", "flashhead_pro", "ditto"}
+# Setup targets that download many GB of weights and need the long timeout.
+_SETUP_HEAVY = {"echomimic3", "flashhead", "flashhead_pro", "ditto"}
+_PORTRAIT_DIR = REPO_DIR / "notebook_assets" / "avatars"   # bundled test portraits
+_CLIP_ID = re.compile(r"^[a-z0-9_-]{1,40}$")
 
 app = FastAPI(title="Avatar Renderer — Temporary Colab GPU Runner")
 
@@ -146,6 +158,23 @@ class PullReq(BaseModel):
 class SetupReq(BaseModel):
     engines: list[str] = ["musetalk", "diff2lip"]
     core_weights: bool = True  # FOMM/Wav2Lip/Diff2Lip/GFPGAN from the model repo
+
+
+class BakeoffReq(BaseModel):
+    candidate: str                     # a name in _BAKEOFF_MODELS | "engine:<name>"
+    quality_mode: str = "high_quality" # tier for engine:<name> candidates
+    portrait: Optional[str] = None     # bare file name in notebook_assets/avatars
+    image_path: Optional[str] = None   # else a file already inside INPUT_DIR
+    clip_id: str = "clip"              # names the clip; TTS audio is cached per (clip_id, text, voice)
+    text: str = "Hello! This avatar is rendering on a Colab GPU."
+    voice: str = "en-US-AriaNeural"
+    audio_path: Optional[str] = None   # else TTS from `text` (cached, so every candidate gets identical audio)
+    max_seconds: float = 0.0           # trim the audio (0 = full length)
+    window: int = 81                   # EchoMimic frames per window (4k+1)
+    steps: int = 8
+    size: int = 768
+    seed: int = 43
+    timeout_sec: int = 7200
 
 
 class RenderReq(BaseModel):
@@ -251,7 +280,8 @@ def setup(req: SetupReq, x_colab_token: Optional[str] = Header(None)):
     if not script.exists():
         raise HTTPException(500, "scripts/colab_gpu_setup.sh missing — pull the branch first")
     argv = ["bash", str(script), "1" if req.core_weights else "0", *req.engines]
-    _run_argv_async(job, argv, timeout=2400)
+    # The bake-off models pull 2–25 GB of weights each; give them longer than the others.
+    _run_argv_async(job, argv, timeout=5400 if _SETUP_HEAVY & set(req.engines) else 2400)
     return {"job_id": job["job_id"], "status": "running"}
 
 
@@ -267,13 +297,17 @@ def _tts(text: str, voice: str) -> str:
     return out
 
 
+def _input_file(name: str, what: str) -> str:
+    path = INPUT_DIR / _safe_name(name)
+    if not path.exists():
+        raise HTTPException(400, f"{what} not in INPUT_DIR: {path.name}")
+    return str(path)
+
+
 def _resolve_inputs(req: RenderReq) -> tuple[str, str]:
     # Image
     if req.image_path:
-        img = INPUT_DIR / _safe_name(req.image_path)
-        if not img.exists():
-            raise HTTPException(400, f"image not in INPUT_DIR: {img.name}")
-        image = str(img)
+        image = _input_file(req.image_path, "image")
     elif req.use_sample:
         cands = [REPO_DIR / "zerogpu/assets/alice.png",
                  REPO_DIR / "tests/assets/alice.png"]
@@ -283,13 +317,7 @@ def _resolve_inputs(req: RenderReq) -> tuple[str, str]:
     else:
         raise HTTPException(400, "provide image_path (in INPUT_DIR) or set use_sample=true")
     # Audio
-    if req.audio_path:
-        aud = INPUT_DIR / _safe_name(req.audio_path)
-        if not aud.exists():
-            raise HTTPException(400, f"audio not in INPUT_DIR: {aud.name}")
-        audio = str(aud)
-    else:
-        audio = _tts(req.text, req.voice)
+    audio = _input_file(req.audio_path, "audio") if req.audio_path else _tts(req.text, req.voice)
     return image, audio
 
 
@@ -319,6 +347,76 @@ def render_sample(req: RenderReq, x_colab_token: Optional[str] = Header(None)):
 
     _run_argv_async(job, argv, timeout=req.timeout_sec, on_success=_on_ok)
     return {"job_id": job["job_id"], "status": "running", "expected_artifact": out_name}
+
+
+def _cached_tts(clip_id: str, text: str, voice: str) -> str:
+    """TTS once per (clip, text, voice) so every candidate is driven by the
+    byte-identical audio file."""
+    key = hashlib.sha1(f"{voice}\n{text}".encode("utf-8")).hexdigest()[:10]
+    cached = INPUT_DIR / f"bakeoff_{clip_id}_{key}.mp3"
+    if not cached.exists() or cached.stat().st_size == 0:
+        Path(_tts(text, voice)).replace(cached)
+    return str(cached)
+
+
+@app.post("/bakeoff/run")
+def bakeoff_run(req: BakeoffReq, x_colab_token: Optional[str] = Header(None)):
+    """Run one bake-off candidate on one portrait + clip (see colab/bakeoff_run.py).
+
+    Every parameter is validated against an allowlist or a numeric range; the
+    argv is built here, never from caller-supplied shell."""
+    _auth(x_colab_token)
+    cand = req.candidate
+    if cand.startswith("engine:"):
+        if cand.split(":", 1)[1] not in _KNOWN_ENGINES - {"auto"}:
+            raise HTTPException(400, f"unknown engine in candidate '{cand}'")
+    elif cand not in _BAKEOFF_MODELS:
+        raise HTTPException(400, f"unknown candidate '{cand}'")
+    if req.quality_mode not in _QUALITY:
+        raise HTTPException(400, f"unknown quality_mode '{req.quality_mode}'")
+    if not _CLIP_ID.match(req.clip_id):
+        raise HTTPException(400, "clip_id must match [a-z0-9_-]{1,40}")
+    if not (1 <= req.steps <= 50 and 17 <= req.window <= 161 and (req.window - 1) % 4 == 0
+            and req.size in (384, 512, 640, 768) and 0 <= req.max_seconds <= 600
+            and 60 <= req.timeout_sec <= 14400 and 0 <= req.seed < 2**31):
+        raise HTTPException(400, "numeric parameter out of range "
+                                 "(steps 1-50, window 4k+1 in 17-161, size 384|512|640|768, "
+                                 "max_seconds 0-600, timeout_sec 60-14400)")
+
+    if req.portrait:
+        img = _PORTRAIT_DIR / _safe_name(req.portrait)
+        if not img.exists():
+            raise HTTPException(400, f"portrait not in notebook_assets/avatars: {img.name}")
+        image = str(img)
+    elif req.image_path:
+        image = _input_file(req.image_path, "image")
+    else:
+        raise HTTPException(400, "provide portrait (bundled) or image_path (in INPUT_DIR)")
+    audio = (_input_file(req.audio_path, "audio") if req.audio_path
+             else _cached_tts(req.clip_id, req.text, req.voice))
+
+    stem = f"bakeoff_{cand.replace(':', '-')}_{req.clip_id}_{uuid.uuid4().hex[:8]}"
+    out_path = ARTIFACT_DIR / f"{stem}.mp4"
+    result_name = f"{stem}.bakeoff.json"
+
+    job = _new_job("bakeoff")
+    argv = [sys.executable, str(REPO_DIR / "colab" / "bakeoff_run.py"),
+            "--candidate", cand, "--image", image, "--audio", audio, "--out", str(out_path),
+            "--quality", req.quality_mode, "--max-seconds", str(req.max_seconds),
+            "--window", str(req.window), "--steps", str(req.steps),
+            "--size", str(req.size), "--seed", str(req.seed)]
+
+    def _on_ok(job: dict) -> None:
+        if out_path.exists():
+            job["artifact"] = out_path.name
+            job["artifact_url"] = f"/artifact/{out_path.name}"
+
+    _run_argv_async(job, argv, timeout=req.timeout_sec, on_success=_on_ok,
+                    env={"REPO_DIR": str(REPO_DIR)})
+    # The result JSON (timing, VRAM, metrics, or the error) is written for
+    # failed runs too: GET /logs/<expected_result>.
+    return {"job_id": job["job_id"], "status": "running",
+            "expected_artifact": out_path.name, "expected_result": result_name}
 
 
 if _HAS_MULTIPART:
