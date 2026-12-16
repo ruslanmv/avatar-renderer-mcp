@@ -18,7 +18,16 @@ continuous across speaking and silence (head motion, blinks) lives there and
 never jumps when the avatar starts or stops talking.
 
 Audio is always mono float32 in [-1, 1] at SAMPLE_RATE. One video frame covers
-SAMPLES_PER_FRAME samples.
+SAMPLES_PER_FRAME samples. `feed` returns exactly one frame per SAMPLES_PER_FRAME
+of audio, numbered from 0 within the utterance, all the same size; the session
+treats anything else as an error.
+
+An engine also states what it can do — what it is given (`inputs`), what part of
+the person its model actually generates (`motion_scope`), at what native rate and
+size — and `live_registry.select()` picks by that. A request the installed
+engines cannot meet is refused with the reason for each engine; it is never
+answered with a lesser engine. A head on a warped photograph is not an upper
+body, and a licence that is not known to allow commercial use does not.
 """
 
 from __future__ import annotations
@@ -33,6 +42,11 @@ SAMPLE_RATE = 16000
 SAMPLES_PER_FRAME = SAMPLE_RATE // FPS  # 640
 
 MODES = ("idle", "listening", "thinking", "speaking")
+
+# What the model itself generates, least to most. Motion painted on afterwards
+# (app.live.presence warps the photograph) does not raise an engine's scope.
+MOTION_SCOPES = ("face", "head", "upper_body")
+INPUTS = ("portrait", "reference_video")
 
 
 @dataclass
@@ -96,12 +110,46 @@ class StreamingEngine:
     note: str = ""
     license_key: str = ""
     extra: Dict[str, object] = field(default_factory=dict)
+    # Capabilities. The defaults describe the least capable engine, so an engine
+    # that does not say otherwise can never be picked for more than it does.
+    motion_scope: str = "face"            # one of MOTION_SCOPES: what the model generates
+    inputs: tuple = ("portrait",)         # of INPUTS: what it is opened on
+    native_fps: Optional[float] = FPS     # frames the model really produces per second of audio
+    native_size: Optional[int] = None     # side of the picture the model draws, px (None: the portrait's)
+    # Warm figures from a real run on named hardware ({"hardware", "fps", "vram_gib", "source"}).
+    # None = not measured; never filled from a paper or a README.
+    measured: Optional[Dict[str, object]] = None
 
     def is_available(self) -> bool:
         try:
             return bool(self._available())
         except Exception:
             return False
+
+    def readiness(self) -> str:
+        """"ready", or why this engine cannot be opened here."""
+        if self.is_available():
+            return "ready"
+        return self.note or "its model or a package it needs is not installed"
+
+    def unmet(self, *, motion_scope: str = "face", input_type: str = "portrait", commercial: bool = False) -> List[str]:
+        """Why this engine cannot serve the request — an empty list if it can."""
+        if motion_scope not in MOTION_SCOPES:
+            raise ValueError(f"unknown motion scope '{motion_scope}' (one of {', '.join(MOTION_SCOPES)})")
+        if input_type not in INPUTS:
+            raise ValueError(f"unknown input type '{input_type}' (one of {', '.join(INPUTS)})")
+        why = []
+        if not self.is_available():
+            why.append(f"not available here ({self.readiness()})")
+        if MOTION_SCOPES.index(self.motion_scope) < MOTION_SCOPES.index(motion_scope):
+            why.append(f"its model generates the {self.motion_scope} only, not the {motion_scope.replace('_', ' ')}")
+        if input_type not in self.inputs:
+            why.append(f"it is opened on a {' or '.join(self.inputs).replace('_', ' ')}, not a {input_type.replace('_', ' ')}")
+        if commercial:
+            lic = license_info(self.license_key or self.name)
+            if lic.get("commercial_ok") is not True:      # False, "verify" and unknown all block
+                why.append(f"not cleared for commercial use ({lic.get('license')})")
+        return why
 
     def open(self, portrait: str, **opts) -> StreamSession:
         if not self.is_available():
@@ -119,6 +167,12 @@ class StreamingEngine:
             "requires_gpu": self.requires_gpu,
             "lookahead_ms": self.lookahead_ms,
             "own_motion": self.own_motion,
+            "motion_scope": self.motion_scope,
+            "inputs": list(self.inputs),
+            "native_fps": self.native_fps,
+            "native_size": self.native_size,
+            "measured": self.measured,
+            "readiness": self.readiness(),
             "commercial_ok": lic.get("commercial_ok"),
             "license": lic.get("license"),
             "description": self.description,
@@ -154,6 +208,28 @@ class LiveRegistry:
                 return self._engines[n]
         raise RuntimeError("No live avatar engine is available on this machine.")
 
+    def select(self, engine: Optional[str] = None, *, motion_scope: str = "face", input_type: str = "portrait",
+               commercial: bool = False) -> StreamingEngine:
+        """The engine for a request, or an error that says why there is none.
+
+        With `engine` that one is checked; without, the first registered engine
+        that meets the request. There is no fallback to a lesser engine: asking
+        for an upper body and getting a talking head would be a silent downgrade.
+        """
+        if engine is not None:
+            candidates = [self.get(engine)]
+        else:
+            candidates = list(self._engines.values())
+        reasons = []
+        for e in candidates:
+            why = e.unmet(motion_scope=motion_scope, input_type=input_type, commercial=commercial)
+            if not why:
+                return e
+            reasons.append(f"{e.name}: {'; '.join(why)}")
+        asked = f"{motion_scope.replace('_', ' ')} motion from a {input_type.replace('_', ' ')}" + (
+            ", cleared for commercial use" if commercial else "")
+        raise RuntimeError(f"No live engine can provide {asked}. " + " | ".join(reasons))
+
 
 live_registry = LiveRegistry()
 
@@ -176,6 +252,9 @@ def _register_builtin() -> None:
         "Runs on CPU or any GPU; the mouth is the 96px model's.",
         False, _open_wav2lip, _torch_ok, lookahead_ms=200, own_motion=False,
         license_key="wav2lip_raw",
+        # The model draws a 96 px mouth. Head and shoulder motion is the photograph
+        # being warped (presence.py), which is why the scope is "face".
+        motion_scope="face", native_size=96,
     ))
 
     # Generative engines: listed so clients can see what is coming and why it is
@@ -193,6 +272,7 @@ def _register_builtin() -> None:
         True, _pending("flashhead"), lambda: False, lookahead_ms=960, own_motion=True,
         note="streaming adapter pending the bake-off (candidates flashhead_lite / flashhead_pro)",
         license_key="flashhead_lite",
+        motion_scope="head", native_size=512,
     ))
     live_registry.register(StreamingEngine(
         "ditto",
@@ -201,6 +281,7 @@ def _register_builtin() -> None:
         True, _pending("ditto"), lambda: False, lookahead_ms=200, own_motion=True,
         note="streaming adapter pending the bake-off (candidate ditto)",
         license_key="ditto",
+        motion_scope="head",
     ))
 
 

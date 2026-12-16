@@ -4,7 +4,10 @@ server.py — the live avatar over one WebSocket.
     GET  /live                      the browser page (microphone in, avatar out)
     GET  /live/config               engines, portraits, whether a token is needed
     GET  /live/portraits/{name}     a portrait image (allowlisted names only)
-    WS   /live/ws?portrait=&engine=&voice=&token=
+    WS   /live/ws?portrait=&engine=&voice=&token=&scope=&commercial=
+                                    scope: face | head | upper_body — what the engine's model must
+                                    generate; commercial=1: only engines cleared for commercial use.
+                                    A request no engine can meet is refused with the reasons.
 
 Wire format (deliberately small — a browser, a phone app or a test can speak it):
 
@@ -31,7 +34,9 @@ Run it alone:  python -m app.live.server --port 8765     (binds 127.0.0.1)
 
 Environment: LIVE_TOKEN (require ?token=), LIVE_PORTRAIT_DIR, LIVE_MAX_SESSIONS (2),
 LIVE_MAX_SIDE (512, frame size sent), LIVE_JPEG_QUALITY (80), LIVE_GREETING,
-LIVE_ENGINE, plus the provider variables in providers.py.
+LIVE_ENGINE, LIVE_MOTION_SCOPE (face; the least a session may ask for), LIVE_COMMERCIAL
+(1 = every session must use an engine cleared for commercial use), plus the provider
+variables in providers.py.
 """
 
 from __future__ import annotations
@@ -49,7 +54,7 @@ from typing import Dict, Optional
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 
-from .contract import FPS, SAMPLE_RATE, live_registry
+from .contract import FPS, MOTION_SCOPES, SAMPLE_RATE, live_registry
 
 log = logging.getLogger("avatar-renderer.live.server")
 
@@ -103,10 +108,17 @@ def _providers(voice: Optional[str]) -> dict:
     return out
 
 
-def _open_session(engine_name: Optional[str], portrait: Path, voice: Optional[str]):
+def _truthy(value: Optional[str]) -> bool:
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _open_session(engine_name: Optional[str], portrait: Path, voice: Optional[str],
+                  motion_scope: str = "face", commercial: bool = False):
     from .session import LiveSession
 
-    engine = live_registry.get(engine_name) if engine_name else live_registry.pick()
+    # Strict: an engine that cannot do what was asked — the body, the licence —
+    # is refused with the reason, not replaced by one that can do less.
+    engine = live_registry.select(engine_name, motion_scope=motion_scope, commercial=commercial)
     avatar = engine.open(str(portrait))
     p = _providers(voice)
     session = LiveSession(avatar, asr=p["asr"], llm=p["llm"], tts=p["tts"])
@@ -159,6 +171,8 @@ def live_config():
     return {
         "engines": live_registry.info_all(),
         "default_engine": os.getenv("LIVE_ENGINE") or (live_registry.list_available() or [None])[0],
+        "motion_scope": os.getenv("LIVE_MOTION_SCOPE", "face"),
+        "commercial": _truthy(os.getenv("LIVE_COMMERCIAL")),
         "portraits": names,
         "default_portrait": "professional" if "professional" in names else (names[0] if names else None),
         "auth_required": bool(os.getenv("LIVE_TOKEN")),
@@ -196,6 +210,14 @@ async def live_ws(ws: WebSocket):
     engine_name = q.get("engine") or os.getenv("LIVE_ENGINE") or None
     if engine_name and engine_name not in live_registry.names():
         return await refuse(f"unknown live engine '{engine_name}'", 4404)
+    # What the deployment requires can be raised by a client, never lowered.
+    scope = q.get("scope") or os.getenv("LIVE_MOTION_SCOPE", "face")
+    if scope not in MOTION_SCOPES:
+        return await refuse(f"unknown motion scope '{scope}' (one of {', '.join(MOTION_SCOPES)})", 4404)
+    floor = os.getenv("LIVE_MOTION_SCOPE", "face")
+    if floor in MOTION_SCOPES and MOTION_SCOPES.index(scope) < MOTION_SCOPES.index(floor):
+        scope = floor
+    commercial = _truthy(os.getenv("LIVE_COMMERCIAL")) or _truthy(q.get("commercial"))
 
     with _slots_lock:
         if _slots_used >= _env_int("LIVE_MAX_SESSIONS", 2):
@@ -209,7 +231,8 @@ async def live_ws(ws: WebSocket):
     try:
         await ws.send_text(json.dumps({"type": "loading", "portrait": name}))
         try:
-            session, engine, notes = await asyncio.to_thread(_open_session, engine_name, known[name], q.get("voice"))
+            session, engine, notes = await asyncio.to_thread(_open_session, engine_name, known[name], q.get("voice"),
+                                                             scope, commercial)
         except Exception as exc:  # noqa: BLE001 — told to the client, honestly
             log.exception("could not open a live session")
             return await refuse(str(exc), 1011)

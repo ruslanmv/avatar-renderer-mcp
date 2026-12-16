@@ -456,7 +456,9 @@ def client(monkeypatch):
 
     from app.live import server
 
-    def fake_open(engine_name, portrait, voice):
+    def fake_open(engine_name, portrait, voice, motion_scope="face", commercial=False):
+        if motion_scope != "face" or commercial:           # the real selection decides; only the models are faked
+            live_registry.select(engine_name, motion_scope=motion_scope, commercial=commercial)
         session, _ = make(llm=EchoLLM())
         return session, live_registry.get("wav2lip_stream"), ["test providers"]
 
@@ -729,3 +731,73 @@ def test_fixtures_cover_what_the_handoff_asks_for_and_name_what_is_missing():
     assert "waist_up_presenter" in fixtures.MISSING                 # said, not substituted
     with pytest.raises(KeyError):
         fixtures.turn("nope")
+
+
+# ── what an engine can do, and strict selection (handoff: capabilities, licence) ──
+def test_engines_state_what_their_model_generates():
+    info = {e["name"]: e for e in live_registry.info_all()}
+    lips = info["wav2lip_stream"]
+    assert lips["motion_scope"] == "face" and lips["inputs"] == ["portrait"] and lips["native_size"] == 96
+    assert lips["measured"] is None                            # nothing is claimed that was not measured
+    for name in ("flashhead", "ditto"):
+        assert info[name]["motion_scope"] == "head" and info[name]["available"] is False
+        assert "bake-off" in info[name]["readiness"]            # pending, and it says why
+    assert not any(e["motion_scope"] == "upper_body" for e in info.values())
+
+
+def test_selection_never_answers_a_request_with_a_lesser_engine():
+    from app.live.contract import LiveRegistry, StreamingEngine
+
+    reg = LiveRegistry()
+    opened = lambda portrait, **opts: FakeAvatar()             # noqa: E731
+    reg.register(StreamingEngine("lips", "mouth on a photo", False, opened, lambda: True, license_key="musetalk"))
+    reg.register(StreamingEngine("head", "generated head", True, opened, lambda: True, license_key="ditto",
+                                 motion_scope="head"))
+    reg.register(StreamingEngine("body", "reference-video body", True, opened, lambda: True,
+                                 license_key="not-in-the-licence-table", motion_scope="upper_body",
+                                 inputs=("reference_video",)))
+    reg.register(StreamingEngine("later", "not installed", True, opened, lambda: False, motion_scope="upper_body",
+                                 note="weights not downloaded"))
+
+    assert reg.select().name == "lips" and reg.select(commercial=True).name == "lips"
+    assert reg.select(motion_scope="head").name == "head"
+    assert reg.select(motion_scope="upper_body", input_type="reference_video").name == "body"
+    assert reg.select("head", motion_scope="face").name == "head"   # more than asked is fine
+
+    with pytest.raises(RuntimeError) as none:                  # an upper body from a single photograph: nobody
+        reg.select(motion_scope="upper_body")
+    said = str(none.value)
+    assert "lips: its model generates the face only" in said and "head: its model generates the head only" in said
+    assert "body: it is opened on a reference video, not a portrait" in said
+    assert "later: not available here (weights not downloaded)" in said
+
+    with pytest.raises(RuntimeError, match="not cleared for commercial use"):
+        reg.select(motion_scope="head", commercial=True)        # a research-only licence
+    with pytest.raises(RuntimeError, match=r"not cleared for commercial use \(unknown\)"):
+        reg.select(motion_scope="upper_body", input_type="reference_video", commercial=True)   # unknown = no
+    with pytest.raises(RuntimeError, match="face only"):
+        reg.select("lips", motion_scope="upper_body")           # naming the engine does not get round it
+    with pytest.raises(ValueError):
+        reg.select(motion_scope="whole_body")
+    with pytest.raises(KeyError):
+        reg.select("nope")
+
+
+def test_socket_refuses_a_body_or_a_licence_no_engine_has(client, monkeypatch):
+    http, _ = client
+
+    def refusal(url):
+        with http.websocket_connect(url) as ws:
+            first = json.loads(ws.receive_text())
+            return (json.loads(ws.receive_text()) if first["type"] == "loading" else first)["message"]
+
+    body = refusal("/live/ws?portrait=professional&scope=upper_body")
+    assert "No live engine can provide upper body motion" in body and "wav2lip_stream" in body
+    assert "commercial use" in refusal("/live/ws?portrait=professional&commercial=1")
+    assert "unknown motion scope" in refusal("/live/ws?portrait=professional&scope=legs")
+    monkeypatch.setenv("LIVE_MOTION_SCOPE", "upper_body")       # the deployment's floor cannot be lowered by a client
+    assert "upper body" in refusal("/live/ws?portrait=professional&scope=face")
+    monkeypatch.delenv("LIVE_MOTION_SCOPE")
+    monkeypatch.setenv("LIVE_COMMERCIAL", "1")
+    assert "commercial use" in refusal("/live/ws?portrait=professional")
+    assert http.get("/live/config").json()["commercial"] is True
