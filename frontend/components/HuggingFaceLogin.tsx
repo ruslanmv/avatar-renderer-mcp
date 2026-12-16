@@ -22,13 +22,13 @@ export default function HuggingFaceLogin() {
   if (isAuthenticated) {
     return (
       <div className="flex items-center gap-3">
-        <span className="text-sm text-cyan-200">
+        <span className="hidden text-sm text-slate-600 sm:inline">
           {justSignedUp ? 'Welcome, ' : ''}
           {user?.username ? `@${user.username}` : 'Signed in'}
         </span>
         <button
           onClick={logout}
-          className="flex items-center gap-1.5 rounded-lg border border-cyan-500/30 px-3 py-1.5 text-sm text-cyan-100 transition hover:bg-cyan-500/10"
+          className="btn-secondary"
         >
           <LogOut size={15} />
           Sign out
@@ -40,10 +40,11 @@ export default function HuggingFaceLogin() {
   return (
     <button
       onClick={login}
-      className="flex items-center gap-2 rounded-lg bg-gradient-to-r from-yellow-400 to-amber-500 px-4 py-2 text-sm font-semibold text-black transition hover:opacity-90"
+      className="btn-secondary"
     >
       <LogIn size={16} />
-      Sign in with Hugging Face
+      <span className="hidden sm:inline">Sign in with Hugging Face</span>
+      <span className="sm:hidden">Sign in</span>
     </button>
   );
 }

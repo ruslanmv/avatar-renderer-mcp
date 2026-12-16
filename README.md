@@ -28,6 +28,29 @@ No 3D modeling. No motion capture. No video editing. Just AI.
 
 ---
 
+## Examples
+
+One still portrait and a short script each. The voice, the lip movement, the blinks and the gestures are generated — nothing was filmed. Click a picture to play the clip.
+
+<table>
+  <tr>
+    <td align="center" width="25%"><a href="frontend/public/showcase/welcome.mp4"><img src="frontend/public/showcase/welcome.jpg" alt="Product welcome" width="200"/></a></td>
+    <td align="center" width="25%"><a href="frontend/public/showcase/lesson.mp4"><img src="frontend/public/showcase/lesson.jpg" alt="Lesson intro" width="200"/></a></td>
+    <td align="center" width="25%"><a href="frontend/public/showcase/creator.mp4"><img src="frontend/public/showcase/creator.jpg" alt="Creator update" width="200"/></a></td>
+    <td align="center" width="25%"><a href="frontend/public/showcase/brand.mp4"><img src="frontend/public/showcase/brand.jpg" alt="Brand announcement" width="200"/></a></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Product welcome</b><br/>English (US) · 11 s</td>
+    <td align="center"><b>Lesson intro</b><br/>English (UK) · 11 s</td>
+    <td align="center"><b>Creator update</b><br/>Spanish · 11 s</td>
+    <td align="center"><b>Brand announcement</b><br/>German · 13 s</td>
+  </tr>
+</table>
+
+Rendered by this repository's live engine (`wav2lip_stream` with GFPGAN mouth restoration) on a CPU. The portraits are generated images, not real people. The same clips play with sound on the [web page](https://avatar-renderer-mcp.vercel.app/); to render them again, run `make web-showcase`.
+
+---
+
 ## Why Avatar Renderer MCP?
 
 | | Traditional Video | Stock Avatars | **Avatar Renderer MCP** |
@@ -243,13 +266,13 @@ helm upgrade --install avatar-renderer ./charts/avatar-renderer
 
 ## Frontend
 
-A modern **Next.js** web UI is included for browser-based access:
+A **Next.js** page is included: the examples above, a three-step form to make your own video, and nothing to install for the visitor.
 
 ```bash
 cd frontend && npm install && npm run dev
 ```
 
-Deploy to **Vercel** with one command. Point it at your GPU backend.
+Deploy `frontend/` to **Vercel**; rendering stays on the Hugging Face Space or your own GPU backend. Details in [frontend/README.md](frontend/README.md).
 
 ---
 

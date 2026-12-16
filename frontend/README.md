@@ -1,305 +1,78 @@
 # Avatar Renderer MCP — Frontend
 
-A professional, production-ready Next.js frontend for the Avatar Renderer MCP service. This provides a beautiful, interactive UI for generating talking avatar videos with a complete "choose → speak → generate → embed" workflow.
+The public page for Avatar Renderer MCP, deployed on Vercel. It is a Next.js 14 app
+(React 18, Tailwind CSS) with no backend of its own: videos are rendered on the
+Hugging Face Space and the browser talks to it directly.
 
-## Features
+## What is on the page
 
-- 🎨 **Professional UI** with futuristic design and smooth animations
-- 📤 **File Upload** for avatar images and audio files
-- 🎭 **Avatar Gallery** with pre-built avatar options
-- 📊 **Real-time Progress** tracking with visual feedback
-- 🎬 **Video Preview** with autoplay and download options
-- 📋 **Copy-to-Clipboard** embed code snippets
-- 📱 **Fully Responsive** design for all screen sizes
-- ⚡ **Optimized for Vercel** deployment
+| Section | Component | Notes |
+|---|---|---|
+| Header | `components/Header.tsx` | Section links, Hugging Face sign-in (only when the backend has auth on) |
+| Hero | `components/Hero.tsx` | First showcase clip, silent autoplay with a sound button |
+| Examples | `components/Showcase.tsx` | Clips from `lib/showcase.json`; one plays at a time |
+| Create | `components/Studio.tsx` | Face, script or audio, options; preview and result stay beside the form |
+| Use cases | `components/UseCases.tsx` | Four cards with public-domain photographs |
+| How it works | `components/HowItWorks.tsx` | Three steps and links to the repository and the Space |
+| Footer | `components/Footer.tsx` | Links and picture credits |
 
-## Getting Started
+Content (sample avatars, voices, options, photo credits) lives in `lib/content.ts`.
 
-### Prerequisites
+## Run it
 
-- Node.js 18.x or later
-- npm or yarn
-- A running Avatar Renderer MCP backend (see parent directory)
-
-### Installation
-
-1. Install dependencies:
+Node.js 18 or later.
 
 ```bash
 npm install
-# or
-yarn install
+npm run dev      # http://localhost:3000
+npm run build    # what Vercel runs
 ```
 
-2. Configure environment variables:
+## Configuration
 
-```bash
-cp .env.example .env.local
-```
+All optional; without them the page uses the deployed Space.
 
-Edit `.env.local` and set your backend URL:
+| Variable | Default | Purpose |
+|---|---|---|
+| `NEXT_PUBLIC_HF_SPACE` | `ruslanmv/avatar-renderer` | Space (`owner/name` or URL) that renders the video (`lib/gradioClient.ts`) |
+| `NEXT_PUBLIC_AVATAR_API_BASE` | `https://ruslanmv-avatar-renderer.hf.space` | Backend used for sign-in (`lib/api.ts`) |
 
-```env
-NEXT_PUBLIC_AVATAR_API_BASE=http://localhost:8000
-```
+A visitor can paste their own Hugging Face token under *Options*; it stays in
+their browser and makes the render run on their ZeroGPU quota.
 
-For production, use your deployed backend URL:
+## Pictures and videos
 
-```env
-NEXT_PUBLIC_AVATAR_API_BASE=https://your-backend-domain.com
-```
+Everything is served from `public/`, so nothing on the page depends on a
+third-party image service.
 
-### Development
+- `public/avatars/` — the sample faces: generated portraits (not real people),
+  copied from `notebook_assets/avatars/`. To add one, put a square JPG there and
+  add it to `AVATARS` in `lib/content.ts`. It needs a clear, front-facing face.
+- `public/photos/` — photographs for the use-case cards, CC0. Sources and
+  authors are in `public/photos/CREDITS.md`; keep that file up to date when you
+  change a photo.
+- `public/showcase/` and `lib/showcase.json` — the example clips. They are
+  rendered by this repository's own engine; regenerate them from the repository
+  root with:
 
-Run the development server:
+  ```bash
+  make web-showcase                               # all clips
+  python scripts/web_showcase.py --only welcome   # one clip
+  python scripts/web_showcase.py --restore off    # quick preview
+  ```
 
-```bash
-npm run dev
-# or
-yarn dev
-```
+  The clips (portrait, voice, script) are defined at the top of
+  `scripts/web_showcase.py`. It needs ffmpeg and `requirements-live.txt`; with
+  mouth restoration it takes about one second per frame on a CPU.
 
-Open [http://localhost:3000](http://localhost:3000) in your browser.
+## Deploying
 
-### Building for Production
+Import the repository in Vercel with `frontend/` as the root directory
+(`vercel.json` is already set up), or run `vercel` from this folder. The backend
+cannot run on Vercel: it needs a GPU, model weights and ffmpeg.
 
-```bash
-npm run build
-npm start
-# or
-yarn build
-yarn start
-```
+## Styling
 
-## Deployment to Vercel
-
-### Quick Deploy
-
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/yourusername/avatar-renderer-mcp/tree/main/frontend)
-
-### Manual Deployment
-
-1. Install the Vercel CLI:
-
-```bash
-npm i -g vercel
-```
-
-2. Deploy:
-
-```bash
-vercel
-```
-
-3. Set environment variables in Vercel dashboard:
-
-- Go to your project settings
-- Add `NEXT_PUBLIC_AVATAR_API_BASE` with your backend URL
-- Redeploy
-
-### Important Note on Backend
-
-⚠️ **The backend CANNOT run on Vercel** because it requires:
-- GPU for model inference
-- Large model files (several GB)
-- Long-running processes (video rendering)
-- FFmpeg and other system dependencies
-
-Deploy the backend to:
-- AWS EC2 / GCP Compute / Azure VM with GPU
-- RunPod / Lambda Labs / Paperspace
-- Kubernetes cluster (Helm charts provided in parent directory)
-
-## API Integration
-
-The frontend expects the backend to provide:
-
-### `POST /render-upload`
-
-Accepts multipart form data:
-- `avatar`: Image file (PNG/JPG)
-- `audio`: Audio file (WAV/MP3)
-- `qualityMode`: String ("auto" | "real_time" | "high_quality")
-
-Returns:
-```json
-{
-  "jobId": "uuid",
-  "statusUrl": "/status/uuid",
-  "async": true
-}
-```
-
-### `GET /status/{jobId}`
-
-Returns either:
-- JSON: `{"state": "processing" | "finished" | "error"}`
-- Video: MP4 file (Content-Type: video/mp4)
-
-## Project Structure
-
-```
-frontend/
-├── app/
-│   ├── layout.tsx          # Root layout
-│   ├── page.tsx            # Main page with all UI
-│   └── globals.css         # Global styles + Tailwind
-├── public/                 # Static assets
-├── package.json            # Dependencies
-├── next.config.js          # Next.js config
-├── tailwind.config.js      # Tailwind config
-├── tsconfig.json           # TypeScript config
-└── .env.local              # Local environment variables
-```
-
-## Customization
-
-### Changing the Backend URL
-
-Edit `.env.local`:
-
-```env
-NEXT_PUBLIC_AVATAR_API_BASE=https://your-backend.com
-```
-
-### Adding Custom Avatars
-
-In `app/page.tsx`, update the `AVATARS` array:
-
-```typescript
-const AVATARS = [
-  {
-    id: 'your-avatar',
-    name: 'Your Avatar',
-    desc: 'Description',
-    img: 'https://your-image-url.com/avatar.jpg'
-  },
-  // ...
-];
-```
-
-### Styling
-
-The app uses Tailwind CSS with custom utilities defined in `app/globals.css`.
-
-Key utility classes:
-- `.glass` - Glassmorphism effect
-- `.neumorphic-dark` - Neumorphic card style
-- `.glow-effect` - Glowing hover effect
-- `.avatar-tile` - Avatar gallery tiles
-- `.step-dot` - Progress step indicators
-
-## Features Walkthrough
-
-### 1. Hero Section
-- Eye-catching title with gradient text
-- Call-to-action buttons
-- Feature badges
-- Preview mockup
-
-### 2. Interactive Wizard
-- 4-step progress indicator
-- Avatar selection gallery
-- File upload for custom images/audio
-- Script text area with sample options
-- Quality mode selector
-- Real-time progress tracking
-
-### 3. Video Preview & Embed
-- Auto-playing video player
-- Download MP4 button
-- Copy embed code snippet
-- Syntax-highlighted code display
-
-### 4. Use Cases Section
-- Professional use case cards
-- Icon-based visual hierarchy
-- Gradient accents
-
-### 5. Developer Integration
-- Code examples for backend integration
-- Terminal-styled code blocks
-- Clear implementation guide
-
-## Troubleshooting
-
-### CORS Errors
-
-Make sure your backend has CORS configured to allow requests from your frontend domain:
-
-```python
-# In backend app/api.py
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "https://your-vercel-domain.vercel.app",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-```
-
-### File Upload Fails
-
-Check that:
-1. Backend `/render-upload` endpoint is implemented
-2. Files are within size limits
-3. File types are accepted (PNG/JPG for images, WAV/MP3 for audio)
-
-### Video Doesn't Play
-
-- Ensure the backend returns proper Content-Type: `video/mp4`
-- Check browser console for errors
-- Verify video file is valid MP4
-
-## Browser Support
-
-- Chrome/Edge: Full support
-- Firefox: Full support
-- Safari: Full support (with fallbacks for some CSS features)
-- Mobile browsers: Optimized for touch interactions
-
-## Performance
-
-- Optimized bundle size with Next.js automatic code splitting
-- Images lazy-loaded
-- Smooth animations with CSS transforms
-- Efficient polling with cleanup
-
-## License
-
-See parent directory for license information.
-
-## Contributing
-
-See parent directory for contribution guidelines.
-
-## Support
-
-For issues and questions:
-- Backend issues: See parent directory README
-- Frontend issues: Create an issue in the repository
-
-## Updating the homepage demo video
-
-The production page at `https://avatar-renderer-mcp.vercel.app/` plays the static
-hero assets from `frontend/public/demo.mp4` and `frontend/public/demo-poster.jpg`.
-From the repository root, regenerate both assets with:
-
-```bash
-make web-demo
-```
-
-To generate and deploy in one step when the Vercel CLI is installed and logged in:
-
-```bash
-make web-demo WEB_DEMO_DEPLOY=1
-```
-
-You can override inputs without editing files:
-
-```bash
-make web-demo WEB_DEMO_IMAGE=tests/assets/alice.png WEB_DEMO_AUDIO=tests/assets/hello.wav WEB_DEMO_QUALITY=real_time
-```
+Light theme, one accent colour (indigo), Inter via `next/font`. Shared classes
+(`btn-primary`, `btn-secondary`, `field`, `card`, `section-title`, …) are defined
+in `app/globals.css`.

@@ -7,13 +7,14 @@
 // ---------------------------------------------------------------------------
 
 import { useEffect, useState } from 'react';
-import { KeyRound, Check, LogOut } from 'lucide-react';
+import { Check, KeyRound } from 'lucide-react';
 import { getHfToken, setHfToken, clearHfToken } from '../lib/hfToken';
 
 export default function HfTokenConnect() {
   const [connected, setConnected] = useState(false);
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState('');
+  const [invalid, setInvalid] = useState(false);
 
   useEffect(() => {
     setConnected(Boolean(getHfToken()));
@@ -22,12 +23,13 @@ export default function HfTokenConnect() {
   const connect = () => {
     const t = value.trim();
     if (!t.startsWith('hf_')) {
-      alert('Please paste a valid Hugging Face token (starts with "hf_").');
+      setInvalid(true);
       return;
     }
     setHfToken(t);
     setConnected(true);
     setOpen(false);
+    setInvalid(false);
     setValue('');
   };
 
@@ -38,15 +40,12 @@ export default function HfTokenConnect() {
 
   if (connected) {
     return (
-      <div className="flex items-center gap-2">
-        <span className="flex items-center gap-1 text-sm text-emerald-300">
-          <Check size={15} /> HF token connected
+      <div className="flex min-h-[2.75rem] items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3">
+        <span className="flex items-center gap-1.5 text-sm font-medium text-emerald-800">
+          <Check className="h-4 w-4" aria-hidden="true" /> Using your token
         </span>
-        <button
-          onClick={disconnect}
-          className="flex items-center gap-1.5 rounded-lg border border-cyan-500/30 px-3 py-1.5 text-sm text-cyan-100 hover:bg-cyan-500/10"
-        >
-          <LogOut size={14} /> Disconnect
+        <button type="button" onClick={disconnect} className="text-sm font-medium text-slate-600 hover:text-slate-900">
+          Disconnect
         </button>
       </div>
     );
@@ -54,40 +53,47 @@ export default function HfTokenConnect() {
 
   if (!open) {
     return (
-      <button
-        onClick={() => setOpen(true)}
-        className="flex items-center gap-2 rounded-lg bg-gradient-to-r from-yellow-400 to-amber-500 px-4 py-2 text-sm font-semibold text-black hover:opacity-90"
-        title="Use your own ZeroGPU quota"
-      >
-        <KeyRound size={16} /> Connect HF token
-      </button>
+      <>
+        <button type="button" onClick={() => setOpen(true)} className="btn-secondary w-full">
+          <KeyRound className="h-4 w-4" aria-hidden="true" /> Use my own token
+        </button>
+        <p className="mt-1.5 text-xs text-slate-500">Optional. Renders on your own ZeroGPU quota.</p>
+      </>
     );
   }
 
   return (
-    <div className="flex items-center gap-2">
-      <input
-        type="password"
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
-        placeholder="hf_..."
-        className="rounded-lg border border-cyan-500/30 bg-black/40 px-3 py-1.5 text-sm text-cyan-50 outline-none focus:border-cyan-400"
-        onKeyDown={(e) => e.key === 'Enter' && connect()}
-      />
-      <button
-        onClick={connect}
-        className="rounded-lg bg-cyan-600 px-3 py-1.5 text-sm font-medium hover:bg-cyan-500"
-      >
-        Connect
-      </button>
-      <a
-        href="https://huggingface.co/settings/tokens"
-        target="_blank"
-        rel="noreferrer"
-        className="text-xs text-cyan-400 hover:underline"
-      >
-        get a token
-      </a>
+    <div>
+      <div className="flex gap-2">
+        <input
+          type="password"
+          value={value}
+          onChange={(e) => {
+            setValue(e.target.value);
+            setInvalid(false);
+          }}
+          placeholder="hf_…"
+          aria-label="Hugging Face access token"
+          aria-invalid={invalid}
+          autoComplete="off"
+          className="field"
+          onKeyDown={(e) => e.key === 'Enter' && connect()}
+        />
+        <button type="button" onClick={connect} className="btn-primary shrink-0">
+          Connect
+        </button>
+      </div>
+      <p className={`mt-1.5 text-xs ${invalid ? 'text-red-700' : 'text-slate-500'}`}>
+        {invalid ? 'A Hugging Face token starts with “hf_”. ' : 'Kept in this browser only. '}
+        <a
+          href="https://huggingface.co/settings/tokens"
+          target="_blank"
+          rel="noreferrer"
+          className="font-medium text-indigo-600 hover:text-indigo-800"
+        >
+          Get a token
+        </a>
+      </p>
     </div>
   );
 }
