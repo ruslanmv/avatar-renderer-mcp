@@ -55,6 +55,17 @@ Conversation mode: microphone in, talking avatar out. See `docs/LIVE_AVATAR.md`.
 - Don't commit secrets/tokens. Don't push to branches other than the one assigned.
 - Run tests with coverage opts off if needed: `python -m pytest tests/ -q -o addopts=""`.
 
+## Optional on-demand Colab tests
+
+For an authorized one-off GPU test without a running server, use
+`python scripts/colab_on_demand.py status` first. See
+[the connector instructions](docs/COLAB_GPU_TESTING.md#on-demand-cli).
+Keep coding and running CPU tests when offline. For first login, direct the
+user to the private terminal command in that guide. Never request an OAuth
+code in chat. Only use GPU time within the user's approved scope and budget.
+Test pushed commits with permitted inputs. Report the SHA and whether an
+actual render succeeded. Do not retry paid jobs automatically.
+
 ## GPU testing via the temporary Colab server
 
 Local CUDA is usually unavailable here. To validate engines on a real GPU, use the

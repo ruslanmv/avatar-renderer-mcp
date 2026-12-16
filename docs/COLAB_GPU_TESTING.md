@@ -1,4 +1,54 @@
-# Testing the engines on a Colab GPU (temporary job server)
+# Testing the engines on a Colab GPU
+
+## On-demand CLI
+
+Use this optional path for one test from a Linux or macOS checkout. Claude Code
+can run the commands below from the repository root. No public endpoint or
+notebook server is required. Install [uv](https://docs.astral.sh/uv/) for automatic
+CLI provisioning with uvx, or install `google-colab-cli==0.8.1` in an isolated
+environment. An installed `colab` takes precedence.
+
+1. Run `python scripts/colab_on_demand.py status`. This checks account access
+   without provisioning a VM. If it succeeds, skip login.
+2. For first login run `python scripts/colab_on_demand.py connect` in a private
+   interactive terminal on the same host. Open Google's link and enter the
+   one-time code only in that terminal. The CLI needs a secure OS keyring to
+   reuse this grant. A second account check verifies reuse. Do not send codes
+   or tokens to Claude, paste them in chat or commit credentials.
+3. For headless environments with preconfigured Google Application Default
+   Credentials use `python scripts/colab_on_demand.py --adc status` and add
+   `--adc` before each subcommand. See the [official CLI scopes](https://github.com/googlecolab/google-colab-cli#global-options).
+   Without a secure login path continue local tests and report GPU blocked.
+
+Only run the following commands when GPU costs and the workload are authorized.
+[Colab rules](https://research.google.com/colaboratory/faq.html) prohibit deepfake
+creation on managed runtimes and further restrict remote operation on free
+runtimes. Use a self-managed environment for unsupported workloads.
+
+```bash
+# Optional CUDA check. This allocates its own T4 and does no rendering.
+python scripts/colab_on_demand.py smoke
+
+# One eligible offline test. Use a pushed HEAD, PNG and PCM WAV.
+python scripts/colab_on_demand.py render --engine musetalk \
+  --image character.png --audio test.wav --out output/test.mp4
+```
+
+Each job uses a fresh named T4. Render checks CUDA, uploads only the specified
+media, fetches the exact pushed HEAD from ruslanmv/avatar-renderer-mcp, runs
+the existing setup and strict high_quality render, verifies both streams with
+FFmpeg, downloads the MP4 and attempts teardown even on errors. Local changes
+to the renderer are excluded. The local connector and worker script run as
+checked out. Review both before use. Engine choices are musetalk, diff2lip
+and latentsync. Setup downloads core weights each time and may take minutes.
+GPU availability, memory and model access are not guaranteed.
+
+After a forced interruption or cleanup warning, check `colab sessions` and
+run `colab stop -s NAME` for the printed session only, or use Google's runtime
+manager. Keep authentication consistent with the original command. A missing
+account, blocked network or failed render is not a successful GPU test.
+
+## Temporary job server
 
 This repo can be tested on a **real GPU** from your local Claude Code session by
 turning a Colab GPU runtime into a small, **token-authenticated, allowlisted**

@@ -92,6 +92,15 @@ Offline mode is allowed slower only if explicit. Set an initial warm offline bud
 
 ## 6. Implementation phases and files
 
+### Optional GPU access for Claude Code
+
+Keep development and unit tests local. For a single permitted GPU check or
+strict offline render, follow [On-demand CLI](COLAB_GPU_TESTING.md#on-demand-cli).
+The connector checks account access without allocating compute. Only a
+`smoke` or `render` request starts a T4. Each job attempts to release its own VM.
+Use the existing server for the full comparison workflow. A CUDA check alone
+does not verify a render or live conversation quality.
+
 ### Phase 0 — reproducible baseline and observability (first commit)
 
 - Extend `scripts/live_demo.py` to optionally export separate `user.wav`, `avatar.wav`, mixed preview, and timestamped JSON/JSONL of speaker state, sentence/cues, sample offsets, produced/presented frame IDs, engine/variant, configuration, hardware and timing. Preserve existing CLI. Keep outputs gitignored and local; no private data in artifacts.

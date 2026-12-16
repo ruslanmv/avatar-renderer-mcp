@@ -41,6 +41,16 @@ not missing lip-sync.
 
 To serve it from the main API instead, start that with `LIVE_ENABLED=1`.
 
+### Check speaker separation
+
+Run `python scripts/live_demo.py --fixture demo_roles --out output/demo_roles.mp4`
+with the normal live dependencies. The scripted answer skips the language model.
+By default Ava asks the question off camera and Andrew answers. Check that the
+avatar listens through the pause after “Hi!” and speaks only the reply. The demo
+allows one second of silence before ending the user turn. The server keeps its
+usual threshold. Recording counts quiet frames already played toward the final
+second of rest after the reply.
+
 ## What makes a talking avatar feel real
 
 In order of how much each one matters, and where this version stands:
