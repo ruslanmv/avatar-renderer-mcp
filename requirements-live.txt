@@ -6,3 +6,6 @@ faster-whisper>=1.1        # speech recognition (CPU works; GPU needs cuBLAS/cuD
 edge-tts>=7.0              # the avatar's voice (online service, no key)
 anthropic>=2.21            # the language model (Claude); credentials: `ant auth login` or ANTHROPIC_API_KEY
 websockets>=12             # WebSocket support for uvicorn
+# Measurement only (app/live/qa.py, scripts/edge_lab.py), not needed to run a conversation:
+#   mediapipe>=0.10        # joints for the body check; also set POSE_LANDMARKER_TASK=<pose_landmarker_full.task>
+#                          # (it brings its own OpenCV build — use a separate environment if that matters)

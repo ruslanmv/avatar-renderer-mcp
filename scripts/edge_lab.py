@@ -15,6 +15,12 @@ and measures each result against the portrait it was made from:
                                      product's output, a generated reference.
                                      Without source= its first frame is taken as
                                      the still it is compared with.
+                                       &trace=<dir>   the folder live_demo.py --trace-dir wrote for it:
+                                                      the avatar's and the user's audio, separately,
+                                                      and the sentence starts
+                                       &audio=<wav>   the avatar's voice alone   &user=<wav>  the user's
+                                     Without any of these the recording's own sound track says when
+                                     somebody speaks — it cannot say who, and the report says so.
 
     python scripts/edge_lab.py                                   # baseline against restored
     python scripts/edge_lab.py --clip v3=live:wav2lip_stream?restore=off \\
@@ -39,6 +45,15 @@ does not count as a difference):
     magenta         share of dark mouth pixels that are purple (a lip-model artefact)
     ms/frame        cost of the engine (live and offline connectors)
 
+Then the conversation checks of app/live/qa.py, over the whole recording, with
+"speaking" taken from the audio and not from how the mouth looks: do the lips
+move with the avatar's voice (and how late), do they rest while the user talks,
+does anything move relative to the torso or is the picture only being slid
+about, does the background stay put, is there a jump between sentences. What
+cannot be measured on this machine is printed as n/a with the reason — joints
+need MediaPipe and POSE_LANDMARKER_TASK=<pose_landmarker.task>, identity needs a
+face-embedding model, preference needs people (--ratings).
+
 Output, in --out (default output/edge_lab): <name>.mp4 for rendered clips,
 crops.png (mouth close-ups, one row per clip), report.json, report.md.
 """
@@ -46,7 +61,6 @@ crops.png (mouth close-ups, one row per clip), report.json, report.md.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import subprocess
 import sys
@@ -74,6 +88,13 @@ ZONES = {
     "cheek_r": (0.76, 0.92, 0.55, 0.80),
     "forehead": (0.25, 0.75, 0.05, 0.22),
 }
+TALK = [  # conversation checks: key, heading
+    ("lips", "lips"), ("mouth_activity_speech", "mouth, avatar speaking"), ("lip_audio_corr", "lip↔voice r"),
+    ("lip_audio_lag_ms", "lag ms"), ("listening", "listening"), ("mouth_activity_listening", "mouth, user speaking"),
+    ("head_vs_torso_pct", "head vs torso %"), ("torso_nonrigid_pct", "torso bends %"),
+    ("global_motion_pct", "slides %"), ("limb_travel_pct", "limb travel %"), ("body_articulation", "body"),
+    ("background_drift_pct", "background %"), ("seam_jump_ratio", "seam"), ("sharpness_last_vs_first", "last/first"),
+]
 COLUMNS = [  # key, heading, better
     ("lip_edge", "lip edge", "→1"), ("texture_upper_lip", "upper lip", "→1"), ("texture_chin", "chin", "→1"),
     ("texture_cheeks", "cheeks", "→1"), ("patch", "patch", "→1"), ("flicker", "flicker", "↓"),
@@ -110,24 +131,25 @@ def voices(lines, voice, cache: Path):
     import numpy as np
 
     from app.live.direction import direct, split_tag
-    from app.live.providers import EdgeTTS
+    from app.live.providers import FrozenTTS
     from app.live.session import OUT_RATE
 
-    cache.mkdir(parents=True, exist_ok=True)
-    tts, out = None, []
+    tts, out = FrozenTTS(cache, voice), []                # the same samples for every clip and every run
     for line in lines:
         tone, spoken = split_tag(line)
-        f = cache / (hashlib.sha1(f"{voice}|{spoken}".encode()).hexdigest()[:16] + ".npz")
-        if f.exists():
-            z = np.load(f)
-            audio, words = z["audio"], json.loads(str(z["words"]))
-        else:
-            tts = tts or EdgeTTS(voice)
-            audio, words = tts.synthesize_timed(spoken)
-            np.savez(f, audio=audio, words=json.dumps([list(w) for w in words]))
-        words = [(float(a), float(d), str(w)) for a, d, w in words]
+        audio, words = tts.synthesize_timed(spoken)
         out.append((spoken, np.asarray(audio, np.float32), direct(spoken, audio, OUT_RATE, words, emotion=tone)))
     return out
+
+
+def read_audio(path, rate: int = 16000):
+    """Mono float32 at `rate` from a sound or video file; None if it has no sound."""
+    import numpy as np
+
+    done = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", str(rate),
+                           "-f", "f32le", "pipe:1"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    pcm = np.frombuffer(done.stdout, np.float32)
+    return pcm.copy() if done.returncode == 0 and len(pcm) else None
 
 
 def resample(pcm, src: int, dst: int):
@@ -175,7 +197,7 @@ def render_live(engine_name, options, portrait, script, out_path: Path):
     from app.live.session import OUT_PER_FRAME, OUT_RATE
 
     session = live_registry.get(engine_name).open(str(portrait), **options)
-    frames, speaking, track = [], [], []
+    frames, speaking, track, starts = [], [], [], []
 
     def idle(n):
         for _ in range(n):
@@ -190,18 +212,25 @@ def render_live(engine_name, options, portrait, script, out_path: Path):
         voice = np.concatenate([voice, np.zeros(n * OUT_PER_FRAME - len(voice), np.float32)])
         pcm16 = resample(voice, OUT_RATE, 16000)
         t = time.time()
-        rendered = list(session.feed(pcm16, final=True, direction=direction))[:n]
+        rendered = list(session.feed(pcm16, final=True, direction=direction))
         spent, count = spent + time.time() - t, count + len(rendered)
+        if [f.index for f in rendered] != list(range(n)):  # the mouth would not belong to the voice
+            session.close()
+            raise RuntimeError(f"the engine returned {len(rendered)} frames for {n} frames of audio "
+                               f"(numbered {[f.index for f in rendered][:3]}…)")
         session.perform(direction)
+        starts.append(len(frames))
         for k, fr in enumerate(rendered):
             frames.append(session.present(fr, mode="speaking"))
             speaking.append(True)
             track.append(voice[k * OUT_PER_FRAME:(k + 1) * OUT_PER_FRAME])
         idle(10)
     idle(FPS)
-    info = {"ms_per_frame": round(1000.0 * spent / max(1, count), 1), "running": getattr(session, "restore", None)}
+    audio = np.concatenate(track)
+    info = {"ms_per_frame": round(1000.0 * spent / max(1, count), 1), "running": getattr(session, "restore", None),
+            "avatar_audio": resample(audio, OUT_RATE, 16000), "seams": starts, "speech_from": "avatar_audio"}
     session.close()
-    encode(frames, np.concatenate(track), OUT_RATE, out_path)
+    encode(frames, audio, OUT_RATE, out_path)
     return frames, speaking, info
 
 
@@ -223,7 +252,28 @@ def render_offline(method, options, portrait, script, out_path: Path):
     render_method(method, face_image=str(portrait), audio=str(wav), out_path=str(out_path), **options)
     frames = load_video(out_path)
     wav.unlink(missing_ok=True)
-    return frames, None, {"ms_per_frame": round(1000.0 * (time.time() - t) / max(1, len(frames)), 1)}
+    return frames, None, {"ms_per_frame": round(1000.0 * (time.time() - t) / max(1, len(frames)), 1),
+                          "avatar_audio": resample(audio, OUT_RATE, 16000), "speech_from": "avatar_audio"}
+
+
+def video_sources(path: Path, options: dict) -> dict:
+    """Whose voice is where, for a recording: from its trace folder, from separate
+    files, or — last resort, and labelled — from its own mixed sound track."""
+    if options.get("trace"):
+        from app.live import trace as tracing
+
+        t = tracing.load(find(options["trace"]))
+        return {"avatar_audio": read_audio(t["avatar_wav"]), "user_audio": read_audio(t["user_wav"]),
+                "seams": t["sentence_starts"], "speech_from": "avatar_audio",
+                "summary": t["run"].get("summary"), "run": {k: t["run"].get(k) for k in (
+                    "engine", "engine_options", "variant", "fixture", "commit", "paced_to_real_time")}}
+    if options.get("audio"):
+        user = read_audio(find(options["user"])) if options.get("user") else None
+        return {"avatar_audio": read_audio(find(options["audio"])), "user_audio": user, "speech_from": "avatar_audio"}
+    own = read_audio(path)
+    if own is None:
+        return {}
+    return {"avatar_audio": own, "speech_from": "sound track of the video (cannot tell the user's voice from the avatar's)"}
 
 
 def find(path) -> Path:
@@ -262,11 +312,15 @@ def measure(frames, still, speaking=None):
     if rect is None:
         raise RuntimeError("no face found in the still")
     fx, fy, fw, fh = rect
+    # Only the face is kept per frame (every zone and the close-up lie inside it):
+    # a minute of full frames, aligned, does not fit in memory.
+    top, left = max(0, fy), max(0, fx)
+    face = (slice(top, min(h, fy + int(1.08 * fh))), slice(left, min(w, fx + fw)))
 
-    def zone(name):
+    def zone(name):                               # within the face region
         x0, x1, y0, y1 = ZONES[name]
-        return (slice(max(0, fy + int(y0 * fh)), min(h, fy + int(y1 * fh))),
-                slice(max(0, fx + int(x0 * fw)), min(w, fx + int(x1 * fw))))
+        return (slice(max(0, fy + int(y0 * fh)) - top, min(h, fy + int(y1 * fh)) - top),
+                slice(max(0, fx + int(x0 * fw)) - left, min(w, fx + int(x1 * fw)) - left))
 
     g0 = cv2.cvtColor(still, cv2.COLOR_BGR2GRAY)
     seed = np.zeros((h, w), np.uint8)
@@ -288,6 +342,13 @@ def measure(frames, still, speaking=None):
         broad = cv2.GaussianBlur(g, (0, 0), 4.0 * fine)
         return float((g - mid)[zone("mouth")].std() / max(1e-6, (mid - broad)[zone("mouth")].std()))
 
+    k = max(8, int(0.06 * w))                     # wall patches: top corners, and beside the head
+    spots = [(slice(0, k), slice(0, k)), (slice(0, k), slice(w - k, w))]
+    for x0 in (fx - int(0.75 * fw), fx + int(1.45 * fw)):
+        if 0 <= x0 and x0 + int(0.3 * fw) <= w:
+            spots.append((slice(fy, fy + int(0.6 * fh)), slice(x0, x0 + int(0.3 * fw))))
+    walls = [[] for _ in spots]
+    still_face = still[face]
     aligned, rolls, shifts = [], [], []
     for f in frames:
         p, st, _ = cv2.calcOpticalFlowPyrLK(g0, cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), p0, None,
@@ -297,11 +358,14 @@ def measure(frames, still, speaking=None):
             if ok.sum() >= 6 else None
         if m is None:
             m = np.float32([[1, 0, 0], [0, 1, 0]])
-        aligned.append(cv2.warpAffine(f, m, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE))
+        aligned.append(cv2.warpAffine(f, m, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)[face].copy())
         rolls.append(float(np.degrees(np.arctan2(m[1, 0], m[0, 0]))))
         shifts.append(float(m[0, 2]))
+        gray = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+        for patch, spot in zip(walls, spots):
+            patch.append(gray[spot])
 
-    low0 = cv2.GaussianBlur(still.astype(np.float32), (0, 0), 3)[zone("mouth")]
+    low0 = cv2.GaussianBlur(still_face.astype(np.float32), (0, 0), 3)[zone("mouth")]
     moved = [float(np.abs(cv2.GaussianBlur(a.astype(np.float32), (0, 0), 3)[zone("mouth")] - low0).mean())
              for a in aligned]
     if speaking is None:                          # a mouth that differs from the still is a mouth in use
@@ -310,7 +374,7 @@ def measure(frames, still, speaking=None):
     if len(idx) < 3:
         raise RuntimeError("no speaking frames found")
 
-    d0 = detail(still)
+    d0 = detail(still_face)
     tex0 = {z: float(d0[zone(z)].std()) for z in ZONES}
     det = {i: detail(aligned[i]) for i in idx}
     tex = {z: float(np.mean([det[i][zone(z)].std() for i in idx])) / max(1e-6, tex0[z]) for z in ZONES}
@@ -324,13 +388,7 @@ def measure(frames, still, speaking=None):
     triples = [(i, i + 1, i + 2) for i in idx if i + 1 in gray and i + 2 in gray]
     jitter = float(np.mean([np.abs(gray[a] - 2 * gray[b] + gray[c]).mean() for a, b, c in triples])) if triples else 0.0
 
-    raw = np.stack([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]).astype(np.float32)
-    k = max(8, int(0.06 * w))
-    walls = [raw[:, :k, :k], raw[:, :k, -k:]]
-    for x0 in (fx - int(0.75 * fw), fx + int(1.45 * fw)):
-        if 0 <= x0 and x0 + int(0.3 * fw) <= w:
-            walls.append(raw[:, fy:fy + int(0.6 * fh), x0:x0 + int(0.3 * fw)])
-    background = float(np.mean([p.std(axis=0).mean() for p in walls]))
+    background = float(np.mean([np.stack(p).astype(np.float32).std(axis=0).mean() for p in walls]))
 
     purple = []
     for i in idx:
@@ -340,7 +398,7 @@ def measure(frames, still, speaking=None):
 
     metrics = {
         "frames": len(frames), "speaking_frames": len(idx), "face_px": int(fw),
-        "lip_edge": round(float(np.mean([edges(aligned[i]) for i in idx])) / max(1e-6, edges(still)), 3),
+        "lip_edge": round(float(np.mean([edges(aligned[i]) for i in idx])) / max(1e-6, edges(still_face)), 3),
         "texture_upper_lip": round(tex["upper_lip"], 3), "texture_chin": round(tex["chin"], 3),
         "texture_cheeks": round(cheeks, 3), "texture_forehead": round(tex["forehead"], 3),
         "patch": round(lower / max(1e-6, tex["forehead"]), 3),
@@ -349,10 +407,10 @@ def measure(frames, still, speaking=None):
         "head_roll_range_deg": round(float(np.percentile(rolls, 98) - np.percentile(rolls, 2)), 2),
         "head_shift_range_pct": round(100.0 * float(np.percentile(shifts, 98) - np.percentile(shifts, 2)) / fw, 2),
     }
-    box = (slice(max(0, fy + int(0.58 * fh)), min(h, fy + int(1.06 * fh))),
-           slice(max(0, fx + int(0.16 * fw)), min(w, fx + int(0.84 * fw))))
+    box = (slice(max(0, fy + int(0.58 * fh)) - top, min(h, fy + int(1.06 * fh)) - top),
+           slice(max(0, fx + int(0.16 * fw)) - left, min(w, fx + int(0.84 * fw)) - left))
     show = [idx[int(round(q * (len(idx) - 1)))] for q in (0.1, 0.3, 0.5, 0.7, 0.9)]
-    crops = [still[box]] + [aligned[i][box] for i in show]
+    crops = [still_face[box]] + [aligned[i][box] for i in show]
     return metrics, crops
 
 
@@ -383,6 +441,41 @@ def report(results, out: Path, portrait, lines) -> None:
                   + f", {r['metrics']['speaking_frames']} speaking frames of {r['metrics']['frames']}"
                   + (f", compared with {r['still']}" if r.get("still") else ""))
     md += ["", "Mouth close-ups, aligned to the still: `crops.png`."]
+
+    show = lambda v: "n/a" if v is None else str(v)       # noqa: E731
+    md += ["", "## Conversation checks", "",
+           "Whole recording. Speech is taken from the audio named under each clip. `n/a` = not measured here "
+           "(reason below) — it is not a pass.", "",
+           "| clip | " + " | ".join(h for _, h in TALK) + " |", "|---|" + "---|" * len(TALK)]
+    for name, r in data.items():
+        c = r.get("conversation") or {}
+        v = c.get("verdicts") or {}
+        md.append(f"| {name} | " + " | ".join(
+            ("**fail**" if v.get(k) == "fail" else show(v.get(k))) if k in ("lips", "listening", "body_articulation")
+            else show(c.get(k)) for k, _ in TALK) + " |")
+    md += ["", "lips: the mouth moves with the avatar's own voice (mouth activity is grey levels of change per frame "
+               "beyond the forehead's; r and lag are mouth opening against loudness — a proxy, not SyncNet, and an "
+               "opening mouth naturally leads its sound, so compare lags between clips, not with 0). listening: the "
+               "mouth rests while the user talks. head vs torso / torso bends / slides: motion relative to the torso, "
+               "deformation of the torso, and motion of the whole person, in % of face width. body: fails when "
+               "nothing moves relative to the torso; passes only on joints seen by a pose model.", ""]
+    for name, r in data.items():
+        c = r.get("conversation")
+        if not c:
+            md.append(f"- **{name}** — conversation checks failed: {r.get('conversation_error') or r.get('error')}")
+            continue
+        md.append(f"- **{name}** — speech from: {c['speech_mask_source']}; {c['speaking_frames']} avatar-speech frames"
+                  + (f", {c['user_speaking_frames']} user-speech frames" if c.get("user_speaking_frames") is not None else "")
+                  + f" of {c['frames']}. Not measured: "
+                  + "; ".join(f"{k} ({why})" for k, why in sorted(c["unavailable"].items())) + ".")
+        if r.get("latency"):
+            s = r["latency"]
+            warm = (s.get("render_ms_per_frame") or {}).get("warm") or {}
+            first = (s.get("audio_to_first_frame_ms") or {}).get("warm") or {}
+            md.append(f"  - live path: render warm {show(warm.get('mean'))} ms/frame ({show(s.get('render_fps_warm'))} fps), "
+                      f"audio ready → first frame warm p95 {show(first.get('p95'))} ms, end of user speech → reply "
+                      f"{show(s.get('end_of_speech_to_reply_each_ms'))} ms, stalled mid-sentence {s.get('stalled_mid_sentence')}, "
+                      f"frames paired with their audio: {s.get('frames_paired_with_their_audio')}")
     (out / "report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
 
 
@@ -391,8 +484,13 @@ def main() -> int:
     ap.add_argument("--clip", action="append", help="name=connector (repeat). Default: baseline and restored.")
     ap.add_argument("--portrait", default=str(ROOT / "notebook_assets" / "avatars" / "professional.png"))
     ap.add_argument("--line", action="append", help="a sentence to perform (repeat); may start with a tone tag")
+    ap.add_argument("--fixture", default=None,
+                    help="perform the avatar's answer of a fixture from app/live/fixtures.py, on its frozen audio")
     ap.add_argument("--voice", default=None)
+    ap.add_argument("--audio-cache", default=None, help="folder of frozen synthesised audio (default: <out>/cache)")
     ap.add_argument("--out", default=str(ROOT / "output" / "edge_lab"))
+    ap.add_argument("--ratings", default=None,
+                    help="json of human ratings per clip name, copied into the report as human_rating")
     a = ap.parse_args()
 
     import cv2
@@ -403,9 +501,17 @@ def main() -> int:
     still = cv2.imread(str(portrait))
     if still is None:
         raise SystemExit(f"cannot read {portrait}")
-    lines = a.line or DEFAULT_LINES
+    lines, cache = a.line or DEFAULT_LINES, Path(a.audio_cache) if a.audio_cache else out / "cache"
+    if a.fixture:                                 # the same sentences, voice and samples as live_demo.py --fixture
+        from app.live import fixtures
+        from app.live.session import sentences
+
+        lines = list(sentences([fixtures.turn(a.fixture)["reply"]]))
+        a.voice, cache = a.voice or fixtures.AVATAR_VOICE, Path(a.audio_cache) if a.audio_cache else fixtures.CACHE
     clips = [parse_clip(c) for c in (a.clip or DEFAULT_CLIPS)]
-    script = voices(lines, a.voice, out / "cache") if any(k != "video" for _, k, _, _ in clips) else None
+    script = voices(lines, a.voice, cache) if any(k != "video" for _, k, _, _ in clips) else None
+    ratings = json.loads(find(a.ratings).read_text(encoding="utf-8")) if a.ratings else {}
+    from app.live import qa
 
     results = {}
     for name, kind, target, options in clips:
@@ -418,6 +524,9 @@ def main() -> int:
                 frames, speaking, info = render_offline(target, options, portrait, script, out / f"{name}.mp4")
             else:
                 frames = load_video(find(target))
+                info = video_sources(find(target), options)
+                if info.get("speech_from") == "avatar_audio":     # who speaks is known: no guessing from the mouth
+                    speaking = list(qa.speech_mask(info["avatar_audio"], 16000, len(frames), FPS)[0])
                 source = options.get("source")
                 if source:
                     ref, ref_name = cv2.imread(str(find(source))), str(source)
@@ -432,13 +541,29 @@ def main() -> int:
                              "crops": [still[:8, :8]] * 6}
             continue
         metrics["ms_per_frame"] = info.get("ms_per_frame")
+        metrics["speaking_from"] = ("avatar audio" if kind == "video" and speaking is not None else
+                                    "the engine's sentence frames" if speaking is not None else
+                                    "mouth differs from the still (a guess)")
         results[name] = {"spec": f"{kind}:{target}" + ("?" + "&".join(f"{k}={v}" for k, v in options.items()) if options else ""),
-                         "running": info.get("running"), "still": ref_name, "metrics": metrics, "crops": crops}
+                         "running": info.get("running"), "still": ref_name, "metrics": metrics, "crops": crops,
+                         "latency": info.get("summary"), "run": info.get("run")}
         print("   " + "  ".join(f"{h}={metrics.get(k)}" for k, h, _ in COLUMNS), flush=True)
+        try:
+            talk = qa.conversation_metrics(
+                frames, ref, fps=FPS, avatar_audio=info.get("avatar_audio"), user_audio=info.get("user_audio"),
+                speaking_source=info.get("speech_from"), seams=info.get("seams"), keypoints=qa.pose_keypoints(frames))
+            if name in ratings:
+                talk["human_rating"] = ratings[name]
+                talk["unavailable"].pop("human_rating", None)
+            results[name]["conversation"] = talk
+            print("   " + "  ".join(f"{h}={talk['verdicts'].get(k, talk.get(k))}" for k, h in TALK), flush=True)
+        except Exception as exc:  # noqa: BLE001 — reported in the table, and the run exits non-zero
+            print(f"[{name}] conversation checks FAILED: {exc}", flush=True)
+            results[name]["conversation_error"] = str(exc)
 
     report(results, out, portrait, lines)
     print(f"\n{out / 'report.md'}\n{out / 'crops.png'}")
-    return 1 if any("error" in r for r in results.values()) else 0
+    return 1 if any("error" in r or "conversation_error" in r for r in results.values()) else 0
 
 
 if __name__ == "__main__":

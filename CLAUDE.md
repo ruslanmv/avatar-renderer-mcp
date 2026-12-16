@@ -45,6 +45,18 @@ Conversation mode: microphone in, talking avatar out. See `docs/LIVE_AVATAR.md`.
 - Edge bench: `python scripts/edge_lab.py --clip name=live:<engine>?opt=val --clip name=video:<file>`
   (also `offline:<method>`) → `output/edge_lab/report.md` + `crops.png`. Use it before and after any
   change to compositing; judge edges by its numbers and close-ups, not by eye on a full frame.
+- Measuring a conversation (handoff Phase 0, `docs/LIVE_AVATAR.md` → *Measuring a conversation*):
+  `fixtures.py` (fixed turns `natural15`, `long60`, `listen_only`, `barge_in`; audio frozen under
+  `output/fixtures` by `python -m app.live.fixtures`, checksums recorded per run),
+  `LiveSession(trace=True)` + `trace.py` (`scripts/live_demo.py --fixture <name> --trace-dir <dir>` →
+  `user.wav`, `avatar.wav`, `timeline.jsonl`, `run.json` with the latency summary), `qa.py`
+  (lips against the avatar's own audio, mouth at rest while the user talks, head/torso/joint motion;
+  run by the edge lab with `video:<file>?trace=<dir>` and by the bake-off as `conversation`).
+  Who speaks comes from the audio, not from the mouth. A metric that cannot be measured is `null`
+  with a reason — never 0 or "pass"; the body check passes only on joints from a pose model
+  (`POSE_LANDMARKER_TASK`), never on warp amplitude.
+- Frame contract: `feed()` must return exactly one frame per 40 ms of audio, numbered from 0, one
+  size. The session reports anything else as an `error` event; do not pad, trim or renumber.
 - A provider or engine that fails is reported as an `error` event — same honesty rule as
   the strict tiers; do not swap in a stand-in silently.
 

@@ -206,6 +206,57 @@ class EdgeTTS:
         return np.frombuffer(pcm, np.float32).copy(), words
 
 
+class FrozenTTS:
+    """A voice whose audio is kept on disk, for benches.
+
+    The first time a sentence is asked for, the real voice makes it; from then
+    on — later in the run, in the next run, for another engine — the very same
+    samples and word times come back. Two engines can only be compared on
+    identical audio, and a service voice is not guaranteed to say a sentence
+    the same way twice. `used` records the SHA-256 of what each sentence
+    sounded like, so a report can prove which audio it was measured on.
+
+    Not for conversations: a cached sentence has no synthesis delay, so
+    time-to-first-voice measured through it says nothing about the voice.
+    """
+
+    def __init__(self, folder, voice: Optional[str] = None, make=None) -> None:
+        from pathlib import Path
+
+        self.folder, self.voice = Path(folder), voice
+        self._make = make or (lambda: EdgeTTS(voice))
+        self._inner = None
+        self.used: dict = {}               # sentence → {"sha256", "samples", "from_cache"}
+
+    def synthesize(self, text: str):
+        return self.synthesize_timed(text)[0]
+
+    def synthesize_timed(self, text: str):
+        import hashlib
+        import json
+
+        import numpy as np
+
+        self.folder.mkdir(parents=True, exist_ok=True)
+        f = self.folder / (hashlib.sha1(f"{self.voice}|{text}".encode()).hexdigest()[:16] + ".npz")
+        cached = f.exists()
+        if cached:
+            z = np.load(f)
+            audio, words = np.asarray(z["audio"], np.float32), json.loads(str(z["words"]))
+        else:
+            self._inner = self._inner or self._make()
+            if hasattr(self._inner, "synthesize_timed"):
+                audio, words = self._inner.synthesize_timed(text)
+            else:
+                audio, words = self._inner.synthesize(text), []
+            audio = np.asarray(audio, np.float32).ravel()
+            if len(audio):                 # a failed synthesis is not worth keeping
+                np.savez(f, audio=audio, words=json.dumps([list(w) for w in words]))
+        self.used[text] = {"sha256": hashlib.sha256(np.ascontiguousarray(audio).tobytes()).hexdigest(),
+                           "samples": int(len(audio)), "from_cache": cached}
+        return audio, [(float(a), float(d), str(w)) for a, d, w in words]
+
+
 def default_providers(voice: Optional[str] = None) -> dict:
     """Build what is installed; report what is not. Returns
     {"asr", "llm", "tts", "notes": [...]} with None for anything unavailable.

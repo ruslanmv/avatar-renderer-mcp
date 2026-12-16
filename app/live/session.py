@@ -23,6 +23,18 @@ inside a sentence is still possible and is counted as an underrun.
 
 Barge-in: speech from the user while the avatar is thinking or talking cancels
 the reply, drops what is queued and returns to listening.
+
+Frame contract: for a sentence of n video frames of audio the engine must return
+exactly n frames, numbered 0..n-1, all the same size. Anything else would shift
+the mouth against the voice, so it is reported as an `error` event and the reply
+stops there — it is never padded, trimmed or renumbered into looking fine.
+
+Trace (`trace=True`): every step of a turn is recorded with a monotonic time
+stamp — recognition, first token, each sentence's voice, planning and render
+(first and last frame, cold or warm), and every frame shown (which sentence,
+which frame, how long it waited in the queue, how long `present` took, and the
+microphone and output sample positions). `scripts/live_demo.py --trace-dir`
+writes it out. All durations in this file come from one monotonic clock.
 """
 
 from __future__ import annotations
@@ -110,6 +122,12 @@ class _Out:
     total: int = 0                         # …with the number of frames the sentence has
     direction: "object" = None             # …and how to perform it (app.live.direction)
     raw: Optional[str] = None              # …and the sentence as the model wrote it (with its tag)
+    sid: int = -1                          # which sentence of the reply this frame belongs to
+    made: float = 0.0                      # when the engine produced it (session clock, seconds)
+
+
+class EngineFault(RuntimeError):
+    """The engine broke the frame contract (count, order or size)."""
 
 
 SPEED_SAFETY = 0.7                         # trust this much of the engine's measured speed
@@ -119,7 +137,8 @@ class LiveSession:
     def __init__(self, avatar: StreamSession, *, asr=None, llm=None, tts=None,
                  system: Optional[str] = None, turn: Optional[TurnConfig] = None,
                  end_of_turn=None, barge_in: bool = True, barge_ms: int = 300,
-                 threaded: bool = True, max_history: int = 40) -> None:
+                 threaded: bool = True, max_history: int = 40,
+                 trace: bool = False, trace_max: int = 400_000) -> None:
         import numpy as np
 
         self._np = np
@@ -146,11 +165,47 @@ class LiveSession:
         self._said_raw: List[str] = []     # the same, as the model wrote them (tone tags included)
         self._last_nod = -1e9
         self._frames_out = 0
+        self._mic_samples = 0              # microphone samples received (16 kHz)
+        self._clock0 = time.perf_counter() # every time in metrics and the trace counts from here
+        self._renders = 0                  # sentences the engine has rendered (0 = the next one is cold)
+        self._shape = None                 # frame size the engine committed to with its first frame
+        self.tracing = bool(trace)
+        self.trace: List[dict] = []        # see the module docstring
+        self.trace_max, self.trace_dropped = int(trace_max), 0
 
     # ── helpers ─────────────────────────────────────────────────────────────
     def _emit(self, **ev) -> None:
         with self._lock:
             self._events.append(ev)
+
+    def now(self) -> float:
+        """Seconds on the session's monotonic clock."""
+        return time.perf_counter() - self._clock0
+
+    def _rec(self, kind: str, **fields) -> None:
+        """One trace record. Called from the reply thread and from `step`."""
+        if not self.tracing:
+            return
+        if len(self.trace) >= self.trace_max:
+            self.trace_dropped += 1        # said in the export; a full trace is not a complete one
+            return
+        fields.setdefault("t", round(self.now(), 4))
+        self.trace.append(dict(kind=kind, **fields))
+
+    def _check(self, frame, k: int, n: int) -> None:
+        """Frame k of a sentence of n: the right one, and the same size as the others?"""
+        if k >= n:
+            raise EngineFault(f"the avatar engine returned more than the {n} frames its audio covers")
+        image, index = getattr(frame, "image", None), getattr(frame, "index", None)
+        if image is None or getattr(image, "ndim", 0) != 3:
+            raise EngineFault(f"the avatar engine returned no image for frame {k} of {n}")
+        if index != k:
+            raise EngineFault(f"the avatar engine returned frame {index} where frame {k} of {n} was due")
+        shape = tuple(image.shape)
+        if self._shape is None:
+            self._shape = shape
+        elif shape != self._shape:
+            raise EngineFault(f"the avatar engine changed frame size from {self._shape} to {shape}")
 
     def _resample(self, pcm, src: int, dst: int):
         np = self._np
@@ -189,7 +244,7 @@ class LiveSession:
             tone = carried[0] = tone or carried[0]
             if not spoken:
                 return spoken, sentence, np.zeros(0, np.float32), None
-            words, t_tts = None, time.time()
+            words, t_tts = None, self.now()
             if hasattr(self.tts, "synthesize_timed"):      # the voice knows when each word starts
                 voice, words = self.tts.synthesize_timed(spoken)
             else:
@@ -197,10 +252,15 @@ class LiveSession:
             voice, cut = self._trim(np.asarray(voice, np.float32).ravel())
             if words:
                 words = [(max(0.0, a - cut), d, w) for a, d, w in words]
-            m.setdefault("tts_first_audio_ms", int((time.time() - m["t0"]) * 1000))
+            t_voice = self.now()
+            m.setdefault("tts_first_audio_ms", int((t_voice - m["t0"]) * 1000))
             log.debug("voice for %r: %.2fs of audio in %.2fs", spoken[:40], len(voice) / float(OUT_RATE),
-                      time.time() - t_tts)
-            return spoken, sentence, voice, direct(spoken, voice, OUT_RATE, words, emotion=tone)
+                      t_voice - t_tts)
+            direction = direct(spoken, voice, OUT_RATE, words, emotion=tone)
+            self._rec("tts", epoch=m["epoch"], text=spoken, start=round(t_tts, 4), end=round(t_voice, 4),
+                      samples=int(len(voice)), rate=OUT_RATE, word_times=bool(words),
+                      planning_ms=round((self.now() - t_voice) * 1000, 2))
+            return spoken, sentence, voice, direction
 
         if not self.threaded:
             for sentence in parts:
@@ -250,9 +310,11 @@ class LiveSession:
                 if text is None:
                     if self.asr is None:
                         raise RuntimeError("no speech recogniser is configured")
-                    t = time.time()
+                    t = self.now()
                     text = (self.asr.transcribe(audio) or "").strip()
-                    m["asr_ms"] = int((time.time() - t) * 1000)
+                    m["asr_ms"] = int((self.now() - t) * 1000)
+                    self._rec("asr", epoch=epoch, start=round(t, 4), ms=m["asr_ms"],
+                              samples=int(len(audio)) if audio is not None else 0, text=text)
                 self._emit(type="transcript", text=text)
                 if not text or not live():
                     return
@@ -264,7 +326,9 @@ class LiveSession:
                     del self.history[0]
 
                 def _first():
-                    m.setdefault("llm_first_token_ms", int((time.time() - t0) * 1000))
+                    if "llm_first_token_ms" not in m:
+                        m["llm_first_token_ms"] = int((self.now() - t0) * 1000)
+                        self._rec("llm_first_token", epoch=epoch)
 
                 parts = sentences(self.llm.reply(list(self.history), self.system), on_first=_first)
             else:
@@ -281,35 +345,81 @@ class LiveSession:
                 voice = np.concatenate([voice, np.zeros(n * OUT_PER_FRAME - len(voice), np.float32)])
                 pcm16 = self._resample(voice, OUT_RATE, SAMPLE_RATE)
                 pcm16 = np.concatenate([pcm16, np.zeros(max(0, n * SAMPLES_PER_FRAME - len(pcm16)), np.float32)])
-                k, t = 0, time.time()
+                sid, cold = m["sentences"], self._renders == 0
+                m["sentences"] += 1
+                m["frames_expected"] += n
+                m["voice_samples"] += n * OUT_PER_FRAME
+                k, t = 0, self.now()
+                t_first = t_last = None
+                waits = []                 # time between one frame and the next, as the engine delivered them
                 self._speed = None
-                for frame in self.avatar.feed(pcm16[:n * SAMPLES_PER_FRAME], final=True, direction=direction):
-                    if not live() or k >= n:
-                        break
-                    first = k == 0
-                    self._q.put(_Out(epoch, "frame", frame, voice[k * OUT_PER_FRAME:(k + 1) * OUT_PER_FRAME],
-                                     sentence if first else None, n if first else 0,
-                                     direction if first else None, raw if first else None))
-                    k += 1
-                    if k >= 8:             # one model batch: enough to time the engine
-                        self._speed = k / (max(time.time() - t, 1e-3) * FPS)
+                fault = None
+                try:
+                    for frame in self.avatar.feed(pcm16[:n * SAMPLES_PER_FRAME], final=True, direction=direction):
+                        if not live():
+                            break
+                        self._check(frame, k, n)
+                        waits.append(self.now() - (t if t_last is None else t_last))
+                        t_last = self.now()
+                        t_first = t_last if t_first is None else t_first
+                        first = k == 0
+                        self._q.put(_Out(epoch, "frame", frame, voice[k * OUT_PER_FRAME:(k + 1) * OUT_PER_FRAME],
+                                         sentence if first else None, n if first else 0,
+                                         direction if first else None, raw if first else None,
+                                         sid=sid, made=t_last))
+                        k += 1
+                        if k >= 8:             # one model batch: enough to time the engine
+                            self._speed = k / (max(t_last - t, 1e-3) * FPS)
+                    if live() and k != n:
+                        raise EngineFault(f"the avatar engine returned {k} frames for {n} frames of audio")
+                except EngineFault as exc:
+                    fault = exc
+                took = self.now() - t
+                m["frames_rendered"] += k
+                self._renders += 1
+                if t_first is not None:
+                    m.setdefault("render_first_frame_ms", int((t_first - t) * 1000))
+                    m.setdefault("cold", cold)
                 if k:
-                    self._speed = k / (max(time.time() - t, 1e-3) * FPS)
+                    self._speed = k / (max(took, 1e-3) * FPS)
                     self._speed_avg = self._speed if self._speed_avg is None else (
                         0.5 * self._speed_avg + 0.5 * self._speed)
                     log.debug("rendered %r: %d frames in %.2fs (%.2fx real time)", sentence[:40], k,
-                              time.time() - t, self._speed)
+                              took, self._speed)
+                self._rec("render", epoch=epoch, sentence=sid, text=sentence, start=round(t, 4),
+                          frames_expected=n, frames=k, cold=cold, complete=bool(k == n and fault is None),
+                          interrupted=not live(),
+                          first_frame_ms=None if t_first is None else round((t_first - t) * 1000, 2),
+                          last_frame_ms=None if t_last is None else round((t_last - t) * 1000, 2),
+                          ms=round(took * 1000, 3), ms_per_frame=round(took * 1000 / k, 2) if k else None,
+                          frame_wait_ms_p95=round(float(np.percentile(waits, 95)) * 1000, 2) if waits else None,
+                          frame_wait_ms_max=round(max(waits) * 1000, 2) if waits else None,
+                          speed=round(self._speed, 3) if k else None,
+                          samples_16k=n * SAMPLES_PER_FRAME, samples_out=n * OUT_PER_FRAME,
+                          tone=getattr(direction, "emotion", None), tone_from=getattr(direction, "source", None),
+                          cues=[[c.kind, round(float(c.at), 3)] for c in getattr(direction, "cues", None) or []],
+                          error=str(fault) if fault else None)
+                if fault is not None:
+                    raise fault
                 self._q.put(_Out(epoch, "eos"))
         except Exception as exc:
             log.exception("reply failed")
+            if live():
+                m["error"] = str(exc)
+            self._rec("error", epoch=epoch, message=str(exc))
             self._emit(type="error", message=str(exc))
         finally:
             self._q.put(_Out(epoch, "end"))
 
     def _start(self, **kw) -> None:
         self._epoch += 1
-        self._m = {"t0": time.time(), "frames": 0, "underruns": 0, "gap_frames": 0, "interrupted": False,
+        self._m = {"t0": self.now(), "epoch": self._epoch, "frames": 0, "underruns": 0, "gap_frames": 0,
+                   "interrupted": False, "sentences": 0, "frames_expected": 0, "frames_rendered": 0,
+                   "voice_samples": 0,
                    "end_of_turn_wait_ms": self.turn.cfg.end_ms if kw.get("audio") is not None else 0}
+        self._rec("turn_start", epoch=self._epoch, mic_sample=self._mic_samples, out_frame=self._frames_out,
+                  source="audio" if kw.get("audio") is not None else ("say" if kw.get("say") is not None else "text"),
+                  heard_samples=int(len(kw["audio"])) if kw.get("audio") is not None else 0)
         self._said, self._said_raw = [], []
         self._buf.clear()
         self._left = 0
@@ -329,6 +439,8 @@ class LiveSession:
             m["engine_speed"] = round(self._speed_avg, 2) if self._speed_avg else None
             m.pop("t0", None)
             self.metrics.append(m)
+            self._rec("turn_end", epoch=m["epoch"], interrupted=interrupted, out_frame=self._frames_out,
+                      frames=m["frames"], underruns=m["underruns"], gap_frames=m["gap_frames"])
             if self._said:
                 # The model sees its own sentences as it wrote them, tone tags
                 # included, so it keeps writing them.
@@ -380,10 +492,13 @@ class LiveSession:
         """Advance by the duration of `mic` (16 kHz float32), or by `frames`."""
         np = self._np
         if mic is not None and len(mic):
+            self._mic_samples += len(mic)
             for ev in self.turn.push(mic):
                 if ev.kind == "speech_start":
                     if self.state != "listening":
                         if self.barge_in:
+                            self._rec("barge_in", epoch=self._epoch, out_frame=self._frames_out,
+                                      mic_sample=self._mic_samples)
                             self.interrupt()
                             self._emit(type="barge_in")
                     else:
@@ -428,7 +543,7 @@ class LiveSession:
                 if self.state == "thinking":
                     self.state = "speaking"
                     self.turn.start_ms = max(self.turn.cfg.start_ms, self.barge_ms)
-                    self._m["response_ms"] = int((time.time() - self._m["t0"]) * 1000)
+                    self._m["response_ms"] = int((self.now() - self._m["t0"]) * 1000)
                     self._emit(type="state", state="speaking")
                 if item.sentence:
                     self._said.append(item.sentence)
@@ -438,17 +553,35 @@ class LiveSession:
                     self._emit(type="say", text=item.sentence, emotion=getattr(d, "emotion", None),
                                tone_from=getattr(d, "source", None))
                 self._m["frames"] += 1
+                t_show = self.now()
                 images.append(self.avatar.present(item.frame, mode="speaking"))
                 voice.append(item.audio)
                 talking = True
+                if self.tracing:
+                    self._rec("present", t=round(t_show, 4), out_frame=self._frames_out, epoch=item.epoch,
+                              state="speaking", mode="speaking", sentence=item.sid, queued=len(self._buf),
+                              frame=getattr(item.frame, "index", None), voiced=True,
+                              queue_ms=round((t_show - item.made) * 1000, 2) if item.made else None,
+                              present_ms=round((self.now() - t_show) * 1000, 2),
+                              out_sample=self._frames_out * OUT_PER_FRAME, mic_sample=self._mic_samples)
             else:
+                stall = None
                 if self.state == "speaking":
                     # mid-sentence = the engine fell behind playback; otherwise a pause between sentences
+                    stall = "underrun" if self._left > 0 else "gap"
                     self._m["underruns" if self._left > 0 else "gap_frames"] += 1
                 mode = self.state if self.state != "listening" else (
                     "listening" if self.turn.in_speech else "idle")
-                images.append(self.avatar.present(None, mode="idle" if mode == "speaking" else mode))
+                mode = "idle" if mode == "speaking" else mode
+                t_show = self.now()
+                images.append(self.avatar.present(None, mode=mode))
                 voice.append(np.zeros(OUT_PER_FRAME, np.float32))
+                if self.tracing:
+                    self._rec("present", t=round(t_show, 4), out_frame=self._frames_out, epoch=self._epoch,
+                              state=self.state, mode=mode, sentence=None, frame=None, voiced=False, stall=stall,
+                              queued=len(self._buf),
+                              queue_ms=None, present_ms=round((self.now() - t_show) * 1000, 2),
+                              out_sample=self._frames_out * OUT_PER_FRAME, mic_sample=self._mic_samples)
             self._frames_out += 1
 
         with self._lock:

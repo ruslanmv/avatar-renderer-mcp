@@ -519,3 +519,213 @@ def test_socket_refuses_unknown_portrait_engine_and_bad_token(client, monkeypatc
     assert "token" in refusal("/live/ws?portrait=professional&token=wrong")
     with http.websocket_connect("/live/ws?portrait=professional&token=s3cret") as ws:
         assert json.loads(ws.receive_text())["type"] == "loading"
+
+
+# ── frame contract and trace (handoff Phase 0) ───────────────────────────────
+class ShortAvatar(FakeAvatar):
+    """Drops the last three frames of every sentence."""
+
+    def feed(self, pcm16k, final=False, direction=None):
+        frames = list(super().feed(pcm16k, final, direction))
+        yield from frames[:-3]
+
+
+class LongAvatar(FakeAvatar):
+    def feed(self, pcm16k, final=False, direction=None):
+        frames = list(super().feed(pcm16k, final, direction))
+        yield from frames
+        yield StreamFrame(frames[-1].image, len(frames), 0.5)
+
+
+class ShuffledAvatar(FakeAvatar):
+    """Right number of frames, wrong order: the mouth would not match the voice."""
+
+    def feed(self, pcm16k, final=False, direction=None):
+        frames = list(super().feed(pcm16k, final, direction))
+        frames[2], frames[3] = frames[3], frames[2]
+        yield from frames
+
+
+def faulty(avatar_cls):
+    session = LiveSession(avatar_cls(), threaded=False, asr=FakeASR(), tts=FakeTTS(), trace=True,
+                          llm=ScriptedLLM(["It is noon. Anything else?"]))
+    session.say("It is noon. Anything else?")
+    _, events, voiced = drive(session, silence(4.0))
+    return session, events, voiced
+
+
+@pytest.mark.parametrize("avatar_cls, words", [
+    (ShortAvatar, "frames of audio"), (LongAvatar, "more than"), (ShuffledAvatar, "where frame 2")])
+def test_an_engine_that_breaks_the_frame_contract_is_an_error_not_a_quiet_end(avatar_cls, words):
+    session, events, voiced = faulty(avatar_cls)
+    errors = [e["message"] for e in events if e["type"] == "error"]
+    assert len(errors) == 1 and words in errors[0]
+    turn = session.metrics[-1]
+    assert turn["error"] == errors[0]
+    assert turn["sentences"] == 1                           # the reply stopped at the faulty sentence
+    assert session.state == "listening"
+    render = [r for r in session.trace if r["kind"] == "render"]
+    assert len(render) == 1 and render[0]["complete"] is False and render[0]["error"] == errors[0]
+    # a frame is never shown against audio it was not made for
+    shown = [r["frame"] for r in session.trace if r["kind"] == "present" and r["voiced"]]
+    assert shown == list(range(len(shown))) and len(shown) == voiced <= render[0]["frames_expected"]
+
+
+def test_trace_accounts_for_every_frame_shown():
+    session, _ = make(trace=True)
+    n1, _, v1 = drive(session, np.concatenate([silence(0.6), speech(1.0), silence(1.0)]))
+    n2, _, v2 = drive(session, silence(4.0))
+    kinds = [r["kind"] for r in session.trace]
+    for kind in ("turn_start", "asr", "llm_first_token", "tts", "render", "present", "turn_end"):
+        assert kind in kinds, kind
+    assert all(a["t"] <= b["t"] for a, b in zip(session.trace, session.trace[1:]))   # one monotonic clock
+
+    shown = [r for r in session.trace if r["kind"] == "present"]
+    assert [r["out_frame"] for r in shown] == list(range(n1 + n2))                   # one record per output frame
+    assert all(r["out_sample"] == r["out_frame"] * OUT_PER_FRAME for r in shown)
+    assert shown[-1]["mic_sample"] == (n1 + n2) * SAMPLES_PER_FRAME
+    spoken = [(r["sentence"], r["frame"]) for r in shown if r["voiced"]]
+    renders = [r for r in session.trace if r["kind"] == "render"]
+    assert spoken == [(r["sentence"], k) for r in renders for k in range(r["frames"])]
+    assert all(r["queue_ms"] is not None and r["queue_ms"] >= 0 for r in shown if r["voiced"])
+    assert all(r["frame"] is None and r["sentence"] is None for r in shown if not r["voiced"])
+
+    assert [r["cold"] for r in renders] == [True, False]
+    assert all(r["complete"] and r["frames"] == r["frames_expected"] for r in renders)
+    assert all(r["first_frame_ms"] <= r["last_frame_ms"] for r in renders)
+    voices = [r for r in session.trace if r["kind"] == "tts"]
+    assert len(voices) == len(renders) == 2
+    assert all(-(-v["samples"] // OUT_PER_FRAME) == r["frames_expected"] for v, r in zip(voices, renders))
+
+    turn = session.metrics[-1]
+    assert turn["frames"] == turn["frames_rendered"] == turn["frames_expected"] == v1 + v2
+    assert turn["voice_samples"] == (v1 + v2) * OUT_PER_FRAME and turn["cold"] is True
+    assert turn["epoch"] == renders[0]["epoch"] and "error" not in turn
+
+
+def test_trace_marks_barge_in_and_is_off_by_default():
+    session, _ = make(llm=ScriptedLLM(["One. Two. Three. Four. Five. Six. Seven. Eight.", "Okay."]), trace=True)
+    drive(session, np.concatenate([silence(0.6), speech(1.0), silence(1.2)]))
+    heard = session._mic_samples
+    drive(session, np.concatenate([speech(1.0), silence(1.0)]))
+    barge = [r for r in session.trace if r["kind"] == "barge_in"]
+    assert len(barge) == 1 and 0 < barge[0]["mic_sample"] - heard <= SAMPLE_RATE // 2   # noticed within 0.5 s
+    ends = [r for r in session.trace if r["kind"] == "turn_end"]
+    assert ends[0]["interrupted"] is True
+    after = [r for r in session.trace if r["kind"] == "present" and r["out_frame"] >= barge[0]["out_frame"]
+             and r["epoch"] == barge[0]["epoch"]]
+    assert not any(r["voiced"] for r in after)              # nothing of the old reply plays after it
+
+    quiet, _ = make()
+    drive(quiet, np.concatenate([silence(0.6), speech(1.0), silence(3.0)]))
+    assert quiet.trace == [] and quiet.metrics[-1]["frames"] > 0
+
+
+def record(session, pcm, mic, voice):
+    """drive(), keeping what went in and what came out — as scripts/live_demo.py does."""
+    for k in range(0, len(pcm) - SAMPLES_PER_FRAME + 1, SAMPLES_PER_FRAME):
+        tick = session.step(pcm[k:k + SAMPLES_PER_FRAME])
+        mic.append(pcm[k:k + SAMPLES_PER_FRAME])
+        voice.append(tick.audio if tick.audio is not None else np.zeros(OUT_PER_FRAME, np.float32))
+
+
+def test_trace_export_keeps_the_voices_apart_and_sums_up_the_latencies(tmp_path):
+    import wave
+
+    from app.live import trace as tracing
+
+    session, _ = make(trace=True)
+    mic, voice = [], []
+    record(session, np.concatenate([silence(0.6), speech(1.0), silence(5.0)]), mic, voice)
+    said = [{"kind": "user", "text": "what time is it", "start_sample": int(0.6 * SAMPLE_RATE),
+             "end_sample": int(1.6 * SAMPLE_RATE)}]
+    doc = tracing.export(tmp_path, session, mic=np.concatenate(mic), voice=np.concatenate(voice), out_rate=OUT_RATE,
+                         segments=said, run={"engine": "fake", "fixture": None})
+    frames = len(mic)
+    for name, rate, per in (("user.wav", SAMPLE_RATE, SAMPLES_PER_FRAME), ("avatar.wav", OUT_RATE, OUT_PER_FRAME),
+                            ("mixed.wav", OUT_RATE, OUT_PER_FRAME)):
+        with wave.open(str(tmp_path / name)) as f:
+            assert (f.getframerate(), f.getnchannels(), f.getnframes()) == (rate, 1, frames * per), name
+        assert len(doc["files"][name]["sha256"]) == 64
+    with wave.open(str(tmp_path / "user.wav")) as f:        # the user's file holds the user…
+        user = np.frombuffer(f.readframes(f.getnframes()), "<i2")
+    with wave.open(str(tmp_path / "avatar.wav")) as f:      # …the avatar's only the avatar
+        own = np.frombuffer(f.readframes(f.getnframes()), "<i2")
+    assert np.abs(user[int(0.7 * SAMPLE_RATE):int(1.5 * SAMPLE_RATE)]).max() > 4000
+    assert np.abs(own[:int(1.6 * OUT_RATE)]).max() == 0 and np.abs(own).max() > 4000
+
+    s = doc["summary"]
+    turn = session.metrics[-1]
+    assert s["frames_shown"] == frames and s["frames_spoken"] == turn["frames"] > 0
+    assert s["frames_paired_with_their_audio"] is True and s["sentences_incomplete"] == 0 and s["errors"] == []
+    assert s["stalled_mid_sentence"] == 0 and s["barge_ins"] == 0 and s["barge_in_to_silence_ms"] is None
+    assert s["audio_to_first_frame_ms"]["cold"] is not None and s["audio_to_first_frame_ms"]["warm"]["n"] == 1
+    assert s["render_fps_warm"] > 0
+    # heard after the end-of-turn wait, counted in microphone time from the last sample the user spoke
+    assert session.turn.cfg.end_ms - 80 <= s["end_of_speech_to_reply_each_ms"][0] <= session.turn.cfg.end_ms + 400
+    assert doc["clock"] == {"fps": 25, "mic_rate": 16000, "mic_samples_per_frame": 640, "out_rate": 24000,
+                            "out_samples_per_frame": 960}
+    assert doc["hardware"]["cpu_cores"] and doc["engine"] == "fake" and doc["trace_records_dropped"] == 0
+
+    back = tracing.load(tmp_path)
+    assert sum(back["voiced"]) == turn["frames"] and len(back["voiced"]) == frames
+    assert len(back["sentence_starts"]) == 2 and back["run"]["summary"] == s
+    assert tracing.summarise(session.trace)["end_of_speech_to_reply_ms"] is None   # not known without the user's times
+
+
+def test_trace_summary_times_an_interruption_and_finds_no_stale_frames():
+    from app.live import trace as tracing
+
+    session, _ = make(llm=ScriptedLLM(["One. Two. Three. Four. Five. Six. Seven. Eight.", "Okay."]), trace=True)
+    mic, voice = [], []
+    record(session, np.concatenate([silence(0.6), speech(1.0), silence(1.2)]), mic, voice)
+    begin = len(mic) * SAMPLES_PER_FRAME
+    record(session, np.concatenate([speech(1.0), silence(3.0)]), mic, voice)
+    said = [{"kind": "user", "start_sample": int(0.6 * SAMPLE_RATE), "end_sample": int(1.6 * SAMPLE_RATE)},
+            {"kind": "barge_in", "start_sample": begin, "end_sample": begin + SAMPLE_RATE}]
+    s = tracing.summarise(session.trace, said)
+    assert s["barge_ins"] == 1 and s["stale_frames_after_barge_in"] == 0
+    assert 0 < s["barge_in_to_silence_ms"]["max"] <= 500
+    assert len(s["end_of_speech_to_reply_each_ms"]) == 2            # the first question and the interruption
+    # a sentence cut off by the user is not an engine fault
+    assert s["frames_paired_with_their_audio"] is True
+
+
+def test_frozen_voice_returns_the_same_samples_and_says_which(tmp_path):
+    from app.live.providers import FrozenTTS
+
+    calls = []
+
+    class Voice:
+        def synthesize_timed(self, text):
+            calls.append(text)
+            return np.full(100, 0.01 * len(calls), np.float32), [(0.0, 0.1, text.split()[0])]
+
+    first = FrozenTTS(tmp_path, "v", make=Voice)
+    a, words = first.synthesize_timed("Hello there.")
+    again = FrozenTTS(tmp_path, "v", make=Voice)             # a later run, another engine
+    b, words_b = again.synthesize_timed("Hello there.")
+    assert calls == ["Hello there."] and np.array_equal(a, b) and words == words_b == [(0.0, 0.1, "Hello")]
+    assert first.used["Hello there."]["from_cache"] is False and again.used["Hello there."]["from_cache"] is True
+    assert first.used["Hello there."]["sha256"] == again.used["Hello there."]["sha256"]
+    other = FrozenTTS(tmp_path, "another voice", make=Voice)
+    other.synthesize("Hello there.")
+    assert len(calls) == 2                                    # a different voice is different audio
+
+
+def test_fixtures_cover_what_the_handoff_asks_for_and_name_what_is_missing():
+    from app.live import fixtures
+
+    assert {"natural15", "long60", "listen_only", "barge_in"} <= set(fixtures.TURNS)
+    for name in fixtures.TURNS:
+        said = fixtures.lines(name)
+        assert said["user"] and said["avatar"] and not any("[" in s for s in said["avatar"]), name
+    natural = " ".join(fixtures.lines("natural15")["avatar"]).lower()
+    assert all(w in natural for w in ("maybe", "button", "patient", "hmm", "a bit"))   # m, b, p and quiet words
+    assert len(" ".join(fixtures.lines("long60")["avatar"]).split()) > 140             # about a minute at speaking pace
+    assert fixtures.turn("barge_in")["barge_in"] and len(fixtures.lines("barge_in")["user"]) == 2
+    for name, p in fixtures.PORTRAITS.items():
+        assert fixtures.portrait(name).exists() and p["hands_visible"] is False, name
+    assert "waist_up_presenter" in fixtures.MISSING                 # said, not substituted
+    with pytest.raises(KeyError):
+        fixtures.turn("nope")

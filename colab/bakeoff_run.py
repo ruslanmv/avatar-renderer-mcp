@@ -495,6 +495,16 @@ def main() -> int:
             result["metrics"] = video_metrics(str(out), str(audio), seam_frames=seam_frames)
         except Exception as exc:  # a metrics problem must not hide a good render
             result["metrics_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            # Whole-clip conversation checks (app/live/qa.py): lips against the voice, head
+            # and torso against each other, joints when a pose model is present. What it
+            # cannot measure comes back as null with a reason, never as a pass.
+            sys.path.insert(0, str(REPO))
+            from app.live.qa import measure_file
+
+            result["conversation"] = measure_file(str(out), str(audio), seams=seam_frames)
+        except Exception as exc:  # reported, and shown as "not measured" in the report
+            result["conversation_error"] = f"{type(exc).__name__}: {exc}"
         result["ok"] = True
     except subprocess.CalledProcessError as exc:
         result["error"] = f"command failed (exit {exc.returncode}): {' '.join(map(str, exc.cmd))[:300]}"

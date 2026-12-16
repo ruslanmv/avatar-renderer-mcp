@@ -20,6 +20,19 @@ The recording mixes the user's microphone and the avatar's voice into one track,
 so a strip under the picture says whose voice it is — while the user talks the
 avatar is listening, and its mouth is rightly closed.
     --fast                                do not pace to real time (latencies are then not meaningful)
+
+For measurement (the handoff's Phase 0):
+
+    --fixture natural15|long60|listen_only|barge_in
+                                          a fixed conversation from app/live/fixtures.py. Its audio is
+                                          synthesised once and then reused sample for sample (kept under
+                                          output/fixtures), so two engines are compared on identical PCM
+    --engine-opt restore=off              an option for engine.open() (repeat) — the variant under test
+    --trace-dir output/live_demo/run1     also write user.wav, avatar.wav, mixed.wav, timeline.jsonl and
+                                          run.json there: separate tracks, every frame shown with its
+                                          sentence, frame number and sample position, the stage timings,
+                                          the hardware, the commit and the checksum of every audio used
+    --audio-cache DIR                     keep and reuse synthesised audio in DIR without a fixture
 """
 from __future__ import annotations
 
@@ -49,14 +62,42 @@ def main() -> int:
     ap.add_argument("--barge-in", default=None, help="text the user says to interrupt the answer")
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--no-captions", action="store_true")
+    ap.add_argument("--fixture", default=None, help="a fixed conversation from app/live/fixtures.py")
+    ap.add_argument("--engine-opt", action="append", default=[], metavar="KEY=VALUE",
+                    help="option passed to engine.open() (repeat)")
+    ap.add_argument("--trace-dir", default=None, help="write separate tracks, timeline and run descriptor here")
+    ap.add_argument("--audio-cache", default=None, help="folder of frozen synthesised audio (default with --fixture)")
     a = ap.parse_args()
 
     import numpy as np
 
     from app.live import live_registry
     from app.live.contract import FPS, SAMPLE_RATE, SAMPLES_PER_FRAME
-    from app.live.providers import ClaudeLLM, EdgeTTS, FasterWhisperASR, ScriptedLLM
+    from app.live import fixtures
+    from app.live import trace as tracing
+    from app.live.providers import ClaudeLLM, EdgeTTS, FasterWhisperASR, FrozenTTS, ScriptedLLM
     from app.live.session import OUT_PER_FRAME, OUT_RATE, LiveSession
+
+    fixture, barge_after, second = None, 1.5, "Of course. Go ahead."
+    if a.fixture:
+        try:
+            fixture = fixtures.turn(a.fixture)
+        except KeyError as exc:
+            raise SystemExit(str(exc.args[0]))
+        a.user_text, a.user_audio, a.reply = fixture["user"], None, fixture["reply"]
+        a.barge_in = fixture.get("barge_in")
+        barge_after, second = fixture.get("barge_after_s", barge_after), fixture.get("second_reply", second)
+        a.user_voice, a.voice = fixtures.USER_VOICE, a.voice or fixtures.AVATAR_VOICE
+    cache = a.audio_cache or (str(fixtures.CACHE) if fixture else None)
+    options = {}
+    for item in a.engine_opt:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise SystemExit(f"bad --engine-opt {item!r}: expected KEY=VALUE")
+        low = value.lower()
+        options[key] = low == "true" if low in ("true", "false") else (
+            int(value) if value.lstrip("-").isdigit() else value)
+    user_voice = FrozenTTS(cache, a.user_voice) if cache else None
 
     def decode(path_or_bytes, rate):
         cmd = ["ffmpeg", "-loglevel", "error", "-i", "pipe:0" if isinstance(path_or_bytes, bytes) else path_or_bytes,
@@ -66,23 +107,26 @@ def main() -> int:
         return np.frombuffer(raw, np.float32).copy()
 
     def user_speech(text):
-        tts = EdgeTTS(a.user_voice)
+        tts = user_voice or EdgeTTS(a.user_voice)
         pcm = tts.synthesize(text)                       # 24 kHz
         return LiveSession._resample(type("R", (), {"_np": np})(), pcm, OUT_RATE, SAMPLE_RATE)
 
     engine = live_registry.get(a.engine) if a.engine else live_registry.pick()
     print(f"engine: {engine.name}  ({engine.info()['license']})")
     t = time.time()
-    avatar = engine.open(a.portrait)
+    portrait = fixtures.portrait(a.portrait)
+    avatar = engine.open(str(portrait), **options)
     asr = FasterWhisperASR(a.asr_model)
-    tts = EdgeTTS(a.voice)
+    tts = FrozenTTS(cache, a.voice) if cache else EdgeTTS(a.voice)
     if a.reply:
-        llm, llm_name = ScriptedLLM([a.reply, "Of course. Go ahead."]), "scripted reply"
+        llm, llm_name = ScriptedLLM([a.reply, second]), "scripted reply"
     else:
         llm = ClaudeLLM()
         llm_name = f"Claude ({llm.model}, effort {llm.effort})"
-    print(f"ready in {time.time() - t:.1f}s — asr: faster-whisper, llm: {llm_name}, tts: edge-tts")
-    session = LiveSession(avatar, asr=asr, llm=llm, tts=tts)
+    ready_s = time.time() - t
+    print(f"ready in {ready_s:.1f}s — asr: faster-whisper, llm: {llm_name}, "
+          f"tts: edge-tts{' (frozen audio: ' + str(cache) + ')' if cache else ''}")
+    session = LiveSession(avatar, asr=asr, llm=llm, tts=tts, trace=bool(a.trace_dir))
 
     question = decode(a.user_audio, SAMPLE_RATE) if a.user_audio else user_speech(a.user_text)
     barge = user_speech(a.barge_in) if a.barge_in else None
@@ -102,9 +146,11 @@ def main() -> int:
          "-pix_fmt", "yuv420p", str(video_tmp)], stdin=subprocess.PIPE)
 
     mic_track, voice_track, events = [], [], []
+    spoken = []                    # what the user said, in microphone samples: the lab's "user is talking"
     start = time.time()
     frames = 0
     who = {"user": False, "line": "", "tone": ""}
+    gave_up = []                   # waits that ran out: the recording is then not the whole conversation
 
     def captioned(img, state):
         """The frame with a strip underneath: who is talking, and what the avatar is doing."""
@@ -146,10 +192,15 @@ def main() -> int:
                 print(f"  [{ev['at']:6.2f}s] {ev['type']}: {ev.get('text') or ev.get('message') or ''}{tone}")
         return tick
 
-    def play(pcm):
+    def play(pcm, kind="user", text=None):
         who["user"] = True
+        begin = frames * SAMPLES_PER_FRAME
         for k in range(0, len(pcm) - SAMPLES_PER_FRAME + 1, SAMPLES_PER_FRAME):
             feed(pcm[k:k + SAMPLES_PER_FRAME] + room(SAMPLES_PER_FRAME))
+        loud = np.flatnonzero(np.abs(pcm) > max(0.01, 0.02 * float(np.abs(pcm).max()))) if len(pcm) else []
+        if len(loud):              # where the voice is, not the padding around it
+            spoken.append({"kind": kind, "text": text, "start_sample": begin + int(loud[0]),
+                           "end_sample": begin + int(loud[-1]) + 1})
         who["user"] = False
 
     def wait(seconds=None, until_listening=False, limit=120.0):
@@ -162,16 +213,17 @@ def main() -> int:
             if until_listening and tick.state == "listening" and done > 1.0:
                 return
             if done > limit:
-                print("  (gave up waiting)")
+                print(f"  (gave up waiting after {limit:.0f} s of video: the answer is not complete)")
+                gave_up.append(round(frames / FPS, 2))
                 return
 
     wait(1.5)                      # the avatar idles
-    play(question)                 # the user asks
+    play(question, text=None if a.user_audio else a.user_text)   # the user asks
     if barge is not None:
         while session.state != "speaking" and (time.time() - start) < 120:
             feed(room(SAMPLES_PER_FRAME))
-        wait(1.5)
-        play(barge)                # …and interrupts the answer
+        wait(barge_after)
+        play(barge, "barge_in", a.barge_in)   # …and interrupts the answer
     wait(until_listening=True)
     wait(1.0)
 
@@ -197,10 +249,48 @@ def main() -> int:
     wav_tmp.unlink()
 
     report = {"engine": engine.name, "llm": llm_name, "video_seconds": round(frames / FPS, 2),
-              "wall_seconds": round(wall, 2), "paced_to_real_time": not a.fast,
+              "wall_seconds": round(wall, 2), "paced_to_real_time": not a.fast, "complete": not gave_up,
               "turns": session.metrics, "events": events}
     out.with_suffix(".json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\n{out}  ({frames / FPS:.1f}s of video in {wall:.1f}s)")
+    if a.trace_dir:
+        def shown(path):           # inside the repository: relative; elsewhere: the name only
+            try:
+                return Path(path).resolve().relative_to(ROOT).as_posix()
+            except ValueError:
+                return Path(path).name
+
+        run = {
+            "engine": engine.name, "engine_options": options, "engine_info": engine.info(),
+            "variant": {"restore": getattr(avatar, "restore", None)},
+            "portrait": shown(portrait), "fixture": a.fixture, "video": shown(out),
+            "caption_strip_px": strip, "llm": llm_name,
+            "asr": "faster-whisper" + (f" ({a.asr_model})" if a.asr_model else ""),
+            "tts": {"voice": a.voice, "frozen": bool(cache), "sentences": getattr(tts, "used", None)},
+            "user_voice": {"voice": None if a.user_audio else a.user_voice,
+                           "sentences": getattr(user_voice, "used", None)},
+            "paced_to_real_time": not a.fast, "ready_seconds": round(ready_s, 1),
+            "complete": not gave_up, "gave_up_waiting_at_s": gave_up,
+            "video_seconds": round(frames / FPS, 2), "wall_seconds": round(wall, 2),
+            "commit": tracing.git_commit(ROOT),
+            "session": {"barge_in": session.barge_in, "barge_ms": session.barge_ms,
+                        "end_of_turn_ms": session.turn.cfg.end_ms, "start_ms": session.turn.cfg.start_ms},
+            "missing_fixtures": fixtures.MISSING,
+        }
+        doc = tracing.export(a.trace_dir, session, mic=np.concatenate(mic_track), voice=voice, out_rate=OUT_RATE,
+                             segments=spoken, run=run)
+        s = doc["summary"]
+        show = lambda d: "-" if not d else f"p50 {d['p50']} / p95 {d['p95']} / max {d['max']} (n={d['n']})"  # noqa: E731
+        print(f"trace: {a.trace_dir}  ({doc['trace_records']} records)\n"
+              f"  engine, audio ready → first frame: cold {s['audio_to_first_frame_ms']['cold']} ms | "
+              f"warm {show(s['audio_to_first_frame_ms']['warm'])} ms\n"
+              f"  render: cold {s['render_ms_per_frame']['cold']} ms/frame | warm {show(s['render_ms_per_frame']['warm'])} "
+              f"ms/frame = {s['render_fps_warm']} fps\n"
+              f"  end of user speech → reply heard: {s['end_of_speech_to_reply_each_ms']} ms | "
+              f"interruption → silence: {show(s['barge_in_to_silence_ms'])} ms, "
+              f"stale frames after it: {s['stale_frames_after_barge_in']}\n"
+              f"  frames paired with their audio: {s['frames_paired_with_their_audio']} | stalled mid-sentence: "
+              f"{s['stalled_mid_sentence']} | errors: {len(s['errors'])}")
     for i, m in enumerate(session.metrics, 1):
         heard = m.get("end_of_turn_wait_ms", 0) + m.get("response_ms", 0)
         print(f"turn {i}: asr {m.get('asr_ms', '-')} ms | first LLM token {m.get('llm_first_token_ms', '-')} ms | "

@@ -188,6 +188,38 @@ def load_clips(path: str | None) -> dict:
     return clips
 
 
+def conversation_table(rows: list) -> list:
+    """Whole-clip checks from app/live/qa.py. `n/a` is "not measured", with the reason listed — not a pass."""
+    show = lambda v: "n/a" if v is None else (f"**{v}**" if v == "fail" else str(v))  # noqa: E731
+    md = ["Conversation checks (whole clip; speech taken from the audio the candidate was given):", "",
+          "| portrait | candidate | lips | mouth activity | lip↔voice r | lag ms | head vs torso % | torso bends % | "
+          "slides % | limb travel % | body | seam | sharpness last/first |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    notes = []
+    for r in rows:
+        res = r.get("result") or {}
+        c = res.get("conversation")
+        if not c:
+            if r["status"] == "ok":
+                notes.append(f"- `{r['candidate']}` · {r['portrait']}: not measured — "
+                             f"{res.get('conversation_error') or 'the server ran an older bakeoff_run.py'}")
+            continue
+        v = c.get("verdicts") or {}
+        md.append("| " + " | ".join([
+            r["portrait"], f"`{r['candidate']}`", show(v.get("lips")), show(c.get("mouth_activity_speech")),
+            show(c.get("lip_audio_corr")), show(c.get("lip_audio_lag_ms")), show(c.get("head_vs_torso_pct")),
+            show(c.get("torso_nonrigid_pct")), show(c.get("global_motion_pct")), show(c.get("limb_travel_pct")),
+            show(v.get("body_articulation")), show(c.get("seam_jump_ratio")),
+            show(c.get("sharpness_last_vs_first"))]) + " |")
+        why = c.get("unavailable") or {}
+        if why:
+            notes.append(f"- `{r['candidate']}` · {r['portrait']}: not measured — "
+                         + "; ".join(f"{k} ({reason})" for k, reason in sorted(why.items())))
+    if len(md) == 4:
+        md = md[:1] + ["", "none of the renders of this clip were measured."]
+    return md + [""] + notes + ([""] if notes else [])
+
+
 def write_report(out_dir: Path, rows: list, health: dict, args) -> None:
     (out_dir / "report.json").write_text(
         json.dumps({"health": health, "args": vars(args), "results": rows}, indent=2), encoding="utf-8")
@@ -226,6 +258,7 @@ def write_report(out_dir: Path, rows: list, health: dict, args) -> None:
                 fmt(m.get("sharpness"), 0), fmt(m.get("identity_drift")),
                 fmt(m.get("seam_jump_ratio")), r.get("video") or "—"]) + " |")
         md.append("")
+        md += conversation_table([r for r in rows if r["clip"] == cid])
     problems = [r for r in rows if r["status"] != "ok"]
     if problems:
         md += ["## Failures and skips", ""]

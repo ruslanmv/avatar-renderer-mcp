@@ -245,6 +245,24 @@ class Wav2LipStream(StreamSession):
         out[y1:y2, x1:x2] = np.clip(blended + 0.5, 0, 255).astype(np.uint8)
         return out
 
+    def _gates(self, wav, n_frames: int):
+        """(loudness per frame, weight of the generated mouth per frame).
+
+        The mouth is drawn while there is speech and eased back to the photograph
+        in pauses. A frame counts as silent below 12 % of the loudest frame so far
+        (or below room noise), and a silence shorter than four frames inside
+        speech is a quiet consonant, not a pause — so quiet words and sentence
+        tails keep their mouth (tests/test_edge_lab.py pins this down)."""
+        np = self._np
+        rms = []
+        for i in range(n_frames):
+            seg = wav[i * SAMPLES_PER_FRAME:(i + 1) * SAMPLES_PER_FRAME]
+            rms.append(float(np.sqrt(np.mean(seg ** 2))) if len(seg) else 0.0)
+        self._peak = max(self._peak, max(rms) if rms else 0.0)
+        thr = max(_SILENCE_ABS, self._peak * _SILENCE_REL)
+        # The mouth eases in and out of speech over 4 frames (160 ms), not 2.
+        return rms, self._L._speech_gate([r < thr for r in rms], ramp=4)
+
     # ── contract ────────────────────────────────────────────────────────────
     def feed(self, pcm16k, final: bool = False, direction=None) -> Iterator[StreamFrame]:
         np = self._np
@@ -266,14 +284,7 @@ class Wav2LipStream(StreamSession):
             else:   # only frames whose 200 ms window is complete
                 ready = min(n_frames, int((cols - _MEL_WINDOW) / _MEL_PER_FRAME) + 1) if cols >= _MEL_WINDOW else 0
 
-            rms = []
-            for i in range(n_frames):
-                seg = wav[i * SAMPLES_PER_FRAME:(i + 1) * SAMPLES_PER_FRAME]
-                rms.append(float(np.sqrt(np.mean(seg ** 2))) if len(seg) else 0.0)
-            self._peak = max(self._peak, max(rms) if rms else 0.0)
-            thr = max(_SILENCE_ABS, self._peak * _SILENCE_REL)
-            # The mouth eases in and out of speech over 4 frames (160 ms), not 2.
-            gate = self._L._speech_gate([r < thr for r in rms], ramp=4)
+            rms, gate = self._gates(wav, n_frames)
 
             for start in range(self._emitted, ready, self._batch):
                 idx = list(range(start, min(ready, start + self._batch)))

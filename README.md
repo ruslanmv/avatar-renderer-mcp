@@ -125,6 +125,7 @@ pip install -r requirements-live.txt
 python -m app.live.server --port 8765      # open http://127.0.0.1:8765/live
 python scripts/live_demo.py                # or record one conversation turn to an mp4
 python scripts/edge_lab.py                 # measure mouth edges: engines and recordings side by side
+python scripts/live_demo.py --fixture natural15 --trace-dir output/phase0/run1   # fixed turn, separate tracks, timings
 ```
 
 Turn-taking with barge-in, sentence-by-sentence replies, head motion and

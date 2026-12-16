@@ -209,3 +209,52 @@ def test_metrics_separate_frozen_from_moving(tmp_path):
     assert frozen["face_found"] and frozen["upper_face_motion"] < 0.3
     assert moving["upper_face_motion"] > 1.0 > 3 * frozen["upper_face_motion"]
     assert moving["seam_jump_ratio"] > 2 and frozen["seam_jump_ratio"] is None
+
+
+def test_report_shows_conversation_checks_and_what_was_not_measured(driver, tmp_path):
+    talk = {"verdicts": {"lips": "pass", "listening": None, "body_articulation": "fail"},
+            "mouth_activity_speech": 5.1, "lip_audio_corr": 0.62, "lip_audio_lag_ms": -80.0,
+            "head_vs_torso_pct": 0.4, "torso_nonrigid_pct": 0.1, "global_motion_pct": 0.3, "limb_travel_pct": None,
+            "seam_jump_ratio": None, "sharpness_last_vs_first": 0.97,
+            "unavailable": {"identity": "needs a face-embedding model; none is installed",
+                            "limb_travel_pct": "no pose model was run"}}
+    rows = [
+        {"portrait": "professional", "clip": "short", "candidate": "flashhead_pro", "status": "ok", "detail": None,
+         "video": "a.mp4", "result": {"seconds": 12.0, "metrics": {}, "conversation": talk}},
+        {"portrait": "professional", "clip": "short", "candidate": "ditto", "status": "ok", "detail": None,
+         "video": "b.mp4", "result": {"seconds": 9.0, "metrics": {},
+                                      "conversation_error": "RuntimeError: no face found in the still"}},
+    ]
+
+    class Args:
+        out_dir = str(tmp_path)
+
+    driver.write_report(tmp_path, rows, {"gpu": "T4", "vram_gb": 15.0, "torch": "2.x"}, Args())
+    md = (tmp_path / "report.md").read_text(encoding="utf-8")
+    line = next(ln for ln in md.splitlines() if ln.startswith("| professional | `flashhead_pro` | pass"))
+    assert "| **fail** |" in line and "| n/a |" in line and "| 0.62 | -80.0 |" in line   # a missing value is not a pass
+    assert "identity (needs a face-embedding model" in md and "limb_travel_pct (no pose model was run)" in md
+    assert "`ditto` · professional: not measured — RuntimeError: no face found" in md
+
+
+def test_conversation_checks_run_on_a_video_file(tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    if not hasattr(cv2, "CascadeClassifier"):
+        pytest.skip("OpenCV build without Haar cascades")
+    from app.live import qa
+
+    img = cv2.imread(str(ROOT / "notebook_assets" / "avatars" / "professional.png"))
+    if qa.face_rect(img) is None:
+        pytest.skip("no face found in the test portrait")
+    path = str(tmp_path / "frozen.mp4")
+    vw = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), 25, (img.shape[1], img.shape[0]))
+    for _ in range(40):
+        vw.write(img)
+    vw.release()
+    m = qa.measure_file(path)                                # no audio given: nothing is claimed about the lips
+    assert m["frames"] == 40 and m["speech_mask_source"] == "mouth_proxy" and m["verdicts"]["lips"] is None
+    assert m["verdicts"]["body_articulation"] == "fail" and m["still"] == "first frame of the video"
+    assert m["identity"] is None and "identity" in m["unavailable"]
+    with pytest.raises(RuntimeError):
+        qa.measure_file(str(tmp_path / "missing.mp4"))
