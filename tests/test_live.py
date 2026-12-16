@@ -190,6 +190,34 @@ def test_one_turn_listen_think_speak_listen():
     assert "speaking" in avatar.modes and "idle" in avatar.modes
 
 
+def test_demo_roles_listens_through_greeting_pause_then_speaks_only_the_reply():
+    from app.live import fixtures
+
+    demo = fixtures.turn("demo_roles")
+    tts = FakeTTS()
+    session, avatar = make(asr=FakeASR(demo["user"]), llm=ScriptedLLM([demo["reply"]]),
+                           tts=tts, turn=TurnConfig(end_ms=demo["end_ms"]))
+    mic = np.concatenate([silence(0.4), speech(0.6), silence(0.8), speech(3.0)])
+    _, _, voiced = drive(session, mic)
+    assert voiced == avatar.fed == 0
+    assert "listening" in avatar.modes and "speaking" not in avatar.modes
+    _, events, voiced = drive(session, silence(6.0))
+    assert voiced > 0 and session.state == "listening"
+    assert [e["text"] for e in events if e["type"] == "transcript"] == [demo["user"]]
+    assert tts.said == fixtures.lines("demo_roles")["avatar"]
+    assert demo["user"] not in tts.said and fixtures.USER_VOICE != fixtures.AVATAR_VOICE
+
+
+def test_demo_tail_counts_existing_silence():
+    from scripts.live_demo import _tail_frames
+
+    spoken, quiet = np.ones(OUT_PER_FRAME), np.zeros(OUT_PER_FRAME)
+    assert _tail_frames([spoken], 25) == 25
+    assert _tail_frames([spoken] + [quiet] * 6, 25) == 19
+    assert _tail_frames([spoken] + [quiet] * 28, 25) == 0
+    assert _tail_frames([spoken] + [quiet] * 28 + [spoken], 25) == 25
+
+
 def test_voice_padding_is_trimmed():
     session, _ = make()
     session.say("Hello.")
@@ -299,6 +327,17 @@ def test_cues_follow_the_words():
     for d in (yes, no, ask):
         assert kinds(d)[-1] == "blink" and d.cues[-1].at >= d.duration      # a blink as the sentence ends
         assert all(0.0 <= c.at <= d.duration + 0.5 for c in d.cues)
+
+
+def test_short_question_does_not_stack_brows_and_roll_on_curiosity():
+    from app.live.direction import TARGETS, direct
+
+    d = direct("[curious] Ready?")
+    brows = [c for c in d.cues if c.kind == "brow"]
+    assert len(brows) == 1
+    tilt = next(c for c in d.cues if c.kind == "tilt")
+    assert brows[0].amount + d.intensity * TARGETS["curious"]["brow"] <= 0.81
+    assert tilt.amount + 0.5 * d.intensity * TARGETS["curious"]["tilt"] <= 0.81
 
 
 def test_cues_land_on_the_words_the_voice_reports():

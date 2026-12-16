@@ -9,6 +9,7 @@ records the SHA-256 of the samples it used (see `scripts/live_demo.py
 --fixture … --trace-dir …`), so two results can be shown to come from identical
 PCM. To compare on another machine, copy the cache folder; do not regenerate.
 
+    demo_roles    off-camera greeting and question, followed by the avatar's answer
     natural15     ~15 s reply: natural sentences with pauses, the lip closures
                   that lip-sync gets wrong (m, b, p) and quiet words
     long60        ~60 s reply: drift, seams, sustained throughput, underruns
@@ -45,6 +46,13 @@ MISSING = {
 }
 
 TURNS = {
+    "demo_roles": {
+        "about": "one user turn including a pause after Hi, then a short answer and a follow-up",
+        "user": "Hi! Can you tell me in a few words what you can help me with?",
+        "reply": ("[warm] Sure. [neutral] I can answer questions, explain things, and help you get tasks done. "
+                  "[curious] What would you like to start with?"),
+        "end_ms": 1000,  # don't answer in the TTS pause between the greeting and the question
+    },
     "natural15": {
         "about": "pauses, bilabials (m, b, p) and quiet words in a natural answer",
         "user": "Hi! I have never used this before. Where should I begin?",

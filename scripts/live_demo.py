@@ -48,6 +48,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
+def _tail_frames(track, fps):
+    """Count silence already played since the last audible avatar frame."""
+    import numpy as np
+
+    for silent, block in enumerate(reversed(track[-fps:])):
+        if np.any(np.abs(block) > 0.003):
+            return fps - silent
+    return max(0, fps - len(track))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--portrait", default=str(ROOT / "notebook_assets" / "avatars" / "professional.png"))
@@ -72,6 +82,7 @@ def main() -> int:
     import numpy as np
 
     from app.live import live_registry
+    from app.live.turn import TurnConfig
     from app.live.contract import FPS, SAMPLE_RATE, SAMPLES_PER_FRAME
     from app.live import fixtures
     from app.live import trace as tracing
@@ -126,7 +137,8 @@ def main() -> int:
     ready_s = time.time() - t
     print(f"ready in {ready_s:.1f}s — asr: faster-whisper, llm: {llm_name}, "
           f"tts: edge-tts{' (frozen audio: ' + str(cache) + ')' if cache else ''}")
-    session = LiveSession(avatar, asr=asr, llm=llm, tts=tts, trace=bool(a.trace_dir))
+    turn = TurnConfig(end_ms=fixture["end_ms"]) if fixture and "end_ms" in fixture else None
+    session = LiveSession(avatar, asr=asr, llm=llm, tts=tts, turn=turn, trace=bool(a.trace_dir))
 
     question = decode(a.user_audio, SAMPLE_RATE) if a.user_audio else user_speech(a.user_text)
     barge = user_speech(a.barge_in) if a.barge_in else None
@@ -195,8 +207,11 @@ def main() -> int:
     def play(pcm, kind="user", text=None):
         who["user"] = True
         begin = frames * SAMPLES_PER_FRAME
-        for k in range(0, len(pcm) - SAMPLES_PER_FRAME + 1, SAMPLES_PER_FRAME):
-            feed(pcm[k:k + SAMPLES_PER_FRAME] + room(SAMPLES_PER_FRAME))
+        for k in range(0, len(pcm), SAMPLES_PER_FRAME):
+            chunk = pcm[k:k + SAMPLES_PER_FRAME]
+            mic = room(SAMPLES_PER_FRAME)
+            mic[:len(chunk)] += chunk
+            feed(mic)
         loud = np.flatnonzero(np.abs(pcm) > max(0.01, 0.02 * float(np.abs(pcm).max()))) if len(pcm) else []
         if len(loud):              # where the voice is, not the padding around it
             spoken.append({"kind": kind, "text": text, "start_sample": begin + int(loud[0]),
@@ -210,7 +225,7 @@ def main() -> int:
             done = (frames - t0) / FPS
             if seconds is not None and done >= seconds:
                 return
-            if until_listening and tick.state == "listening" and done > 1.0:
+            if until_listening and tick.state == "listening" and not session.turn.in_speech and done > 1.0:
                 return
             if done > limit:
                 print(f"  (gave up waiting after {limit:.0f} s of video: the answer is not complete)")
@@ -225,7 +240,9 @@ def main() -> int:
         wait(barge_after)
         play(barge, "barge_in", a.barge_in)   # …and interrupts the answer
     wait(until_listening=True)
-    wait(1.0)
+    # Only add missing silence after the full reply has drained. Keep trace and MP4 aligned.
+    for _ in range(_tail_frames(voice_track, FPS)):
+        feed(room(SAMPLES_PER_FRAME))
 
     wall = time.time() - start
     enc.stdin.close()

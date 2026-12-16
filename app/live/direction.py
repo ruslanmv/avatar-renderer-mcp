@@ -254,14 +254,19 @@ def direct(text: str, voice=None, rate: int = 24000,
         if add("beat", t - 0.14, 0.36, 0.5 + 0.5 * min(1.0, score)):   # the dip bottoms out on the vowel
             taken.append(t)
             strongest = t if strongest is None else strongest
-    if strongest is not None and emotion not in ("concerned", "sorry", "serious"):
+    # A late stress accent would double the question's held brow raise.
+    overlaps_question = act == "question" and strongest is not None and max(0.0, strongest - 0.18) + 0.55 > duration - 0.7
+    if strongest is not None and not overlaps_question and emotion not in ("concerned", "sorry", "serious"):
         add("brow", strongest - 0.18, 0.55, 0.9 if act == "exclaim" else 0.5, head=False)
 
     if act == "question":
         # The end of a question: brows go up, the head tilts, and both are held
         # a moment past the last word — the look of waiting for the answer.
-        add("brow", duration - 0.7, 1.3, 0.8, head=False)
-        add("tilt", duration - 0.9, 1.7, 0.8, head=False)         # a roll: combines with a dip
+        # Presence already adds the sustained expression (half strength for roll).
+        tone = TARGETS[emotion]
+        strength = max(0.0, min(1.0, d.intensity))
+        add("brow", duration - 0.7, 1.3, 0.8 - strength * max(0.0, tone["brow"]), head=False)
+        add("tilt", duration - 0.9, 1.7, 0.8 - strength * 0.5 * max(0.0, tone["tilt"]), head=False)
     cues.append(Cue("blink", round(duration + 0.08, 3), 0.2, 1.0))     # people blink as a thought ends
     d.cues = sorted(cues, key=lambda c: c.at)
     return d

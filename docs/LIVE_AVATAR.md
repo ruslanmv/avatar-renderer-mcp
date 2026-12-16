@@ -342,6 +342,22 @@ python scripts/live_demo.py --fixture natural15 --engine-opt restore=off \
     --out output/phase0/natural15_v3.mp4 --trace-dir output/phase0/natural15_v3
 ```
 
+To check speaker separation, use `demo_roles` with the same portrait. Ava asks
+the question off camera. Andrew answers and asks a follow-up. This fixture allows
+a one-second pause threshold so a short break after “Hi!” stays in the user turn.
+The live server keeps its usual threshold.
+
+```bash
+python -m app.live.fixtures demo_roles
+python scripts/live_demo.py --fixture demo_roles --engine-opt restore=off \
+    --out output/demo_roles.mp4 --trace-dir output/demo_roles
+```
+
+Check that the face listens through the entire user track and articulates only
+the avatar track. Use `mixed.wav` for playback only. The recorder counts existing
+quiet frames toward the one-second ending after the last audible reply frame.
+It never cuts off a reply to meet that target.
+
 `--trace-dir` writes, next to the recording:
 
 | File | Content |
