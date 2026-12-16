@@ -1,7 +1,7 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Check, Volume2, VolumeX } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { ArrowRight, Check, Play } from 'lucide-react';
 import { SHOWCASE, VOICES } from '../lib/content';
 
 const LANGUAGES = new Set(VOICES.map(([id]) => id.slice(0, 2))).size;
@@ -15,24 +15,21 @@ const FACTS = [
 export default function Hero() {
   const clip = SHOWCASE[0];
   const video = useRef<HTMLVideoElement>(null);
-  const [muted, setMuted] = useState(true);
+  const [playing, setPlaying] = useState(false);
 
-  // Plays silently on its own, unless the visitor asked for less motion.
-  useEffect(() => {
-    const v = video.current;
-    if (!v || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    v.play().catch(() => undefined);
-  }, []);
+  // The clip is a still picture until the visitor asks for it; it plays once, with sound.
+  const play = () => {
+    document.querySelectorAll('video').forEach((v) => {
+      if (v !== video.current) v.pause();
+    });
+    setPlaying(true);
+    video.current?.play().catch(() => setPlaying(false));
+  };
 
-  const toggleSound = () => {
-    const v = video.current;
-    if (!v) return;
-    v.muted = !v.muted;
-    setMuted(v.muted);
-    if (!v.muted) {
-      v.currentTime = 0;
-      v.play().catch(() => undefined);
-    }
+  // Back to the still picture when it is over.
+  const finished = () => {
+    setPlaying(false);
+    video.current?.load();
   };
 
   return (
@@ -75,21 +72,23 @@ export default function Hero() {
                 className="aspect-square w-full object-cover"
                 src={clip.video}
                 poster={clip.poster}
-                muted
-                loop
                 playsInline
-                preload="metadata"
+                preload="none"
+                controls={playing}
+                onPlay={() => setPlaying(true)}
+                onEnded={finished}
                 aria-label={`Example: ${clip.title}`}
               />
-              <button
-                type="button"
-                onClick={toggleSound}
-                className="absolute bottom-4 right-4 inline-flex items-center gap-2 rounded-full bg-white/95 px-3.5 py-2 text-sm font-medium text-slate-900 shadow-md transition-colors hover:bg-white"
-                aria-pressed={!muted}
-              >
-                {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-                {muted ? 'Play with sound' : 'Mute'}
-              </button>
+              {!playing && (
+                <button
+                  type="button"
+                  onClick={play}
+                  className="absolute bottom-4 right-4 inline-flex items-center gap-2 rounded-full bg-white/95 px-4 py-2 text-sm font-medium text-slate-900 shadow-md transition-colors hover:bg-white"
+                >
+                  <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+                  Play example ({Math.round(clip.seconds)} s)
+                </button>
+              )}
             </div>
             <figcaption className="mt-3 text-center text-sm text-slate-500">
               Made from one generated portrait and three sentences. Nothing was filmed.

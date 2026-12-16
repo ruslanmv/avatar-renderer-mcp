@@ -35,7 +35,9 @@ PUBLIC = ROOT / "frontend" / "public" / "showcase"
 MANIFEST = ROOT / "frontend" / "lib" / "showcase.json"
 CACHE = ROOT / "output" / "showcase"
 
-# The portraits are generated images, not photographs of real people.
+# The portraits are generated images, not photographs of real people. Use ones with a
+# closed mouth or a gentle smile: on `brand.png` (wide smile with teeth, stubble) the
+# lip model paints dark patches over the teeth, so it is not shown.
 CLIPS = [
     {
         "id": "welcome", "portrait": "professional.png", "voice": "en-US-AndrewNeural",
@@ -45,10 +47,10 @@ CLIPS = [
                   "My voice, my lips and the way I move were all generated."],
     },
     {
-        "id": "lesson", "portrait": "educator.png", "voice": "en-GB-SoniaNeural",
-        "title": "Lesson intro", "language": "English (UK)",
-        "lines": ["Today we'll look at how plants make their own food.",
-                  "They take in light, water and air, and turn them into the sugar they need to grow."],
+        "id": "lesson", "portrait": "educator.png", "voice": "de-DE-KatjaNeural",
+        "title": "Lesson intro", "language": "German",
+        "lines": ["Heute schauen wir uns an, wie Pflanzen ihre eigene Nahrung herstellen.",
+                  "Sie nehmen Licht, Wasser und Luft auf, und machen daraus den Zucker, den sie zum Wachsen brauchen."],
     },
     {
         "id": "creator", "portrait": "creator.png", "voice": "es-ES-AlvaroNeural",
@@ -56,13 +58,6 @@ CLIPS = [
         "lines": ["¡Hola! ¿Qué tal?",
                   "Hoy te enseño tres trucos para grabar mejores vídeos con tu móvil.",
                   "¿Empezamos?"],
-    },
-    {
-        "id": "brand", "portrait": "brand.png", "voice": "de-DE-ConradNeural",
-        "title": "Brand announcement", "language": "German",
-        "lines": ["Guten Tag, und herzlich willkommen!",
-                  "Unsere neue Kollektion ist ab heute erhältlich, online und in allen Filialen.",
-                  "Wir freuen uns auf Ihren Besuch."],
     },
 ]
 

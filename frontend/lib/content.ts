@@ -20,11 +20,11 @@ export interface SampleAvatar {
 
 // Generated portraits (not photographs of real people), served from /public
 // so the gallery loads instantly and the file can be sent to the backend.
+// Only faces that render cleanly belong here: closed mouth or a gentle smile.
 export const AVATARS: SampleAvatar[] = [
   { id: 'professional', name: 'Professional', desc: 'Support, sales, HR', img: '/avatars/professional.jpg' },
   { id: 'educator', name: 'Educator', desc: 'Courses and tutoring', img: '/avatars/educator.jpg' },
   { id: 'creator', name: 'Creator', desc: 'Social and ads', img: '/avatars/creator.jpg' },
-  { id: 'brand', name: 'Presenter', desc: 'Retail and events', img: '/avatars/brand.jpg' },
 ];
 
 export const VOICES: [id: string, label: string][] = [
