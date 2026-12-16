@@ -35,6 +35,31 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
+def _tail_frames(track, fps):
+    """Count silence already played since the last audible avatar frame."""
+    import numpy as np
+
+    for silent, block in enumerate(reversed(track[-fps:])):
+        if np.any(np.abs(block) > 0.003):
+            return fps - silent
+    return max(0, fps - len(track))
+
+
+DEMO_REPLY = ("[warm] Sure. [neutral] I can answer questions, explain things, and help you get tasks done. "
+              "[curious] What would you like to start with?")
+
+
+def _configure_demo(args):
+    from app.live.turn import TurnConfig
+
+    if args.fixture == "demo_roles":
+        args.reply = DEMO_REPLY
+        args.voice = args.voice or "en-US-AndrewNeural"
+        # Allow a short pause after the greeting without answering mid-question.
+        return TurnConfig(end_ms=1000)
+    return TurnConfig()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--portrait", default=str(ROOT / "notebook_assets" / "avatars" / "professional.png"))
@@ -49,7 +74,11 @@ def main() -> int:
     ap.add_argument("--barge-in", default=None, help="text the user says to interrupt the answer")
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--no-captions", action="store_true")
+    ap.add_argument("--fixture", choices=["demo_roles"], help="script the two-voice demo answer")
     a = ap.parse_args()
+    if a.fixture and a.reply is not None:
+        ap.error("choose either --fixture or --reply")
+    turn = _configure_demo(a)
 
     import numpy as np
 
@@ -82,7 +111,7 @@ def main() -> int:
         llm = ClaudeLLM()
         llm_name = f"Claude ({llm.model}, effort {llm.effort})"
     print(f"ready in {time.time() - t:.1f}s — asr: faster-whisper, llm: {llm_name}, tts: edge-tts")
-    session = LiveSession(avatar, asr=asr, llm=llm, tts=tts)
+    session = LiveSession(avatar, asr=asr, llm=llm, tts=tts, turn=turn)
 
     question = decode(a.user_audio, SAMPLE_RATE) if a.user_audio else user_speech(a.user_text)
     barge = user_speech(a.barge_in) if a.barge_in else None
@@ -148,8 +177,11 @@ def main() -> int:
 
     def play(pcm):
         who["user"] = True
-        for k in range(0, len(pcm) - SAMPLES_PER_FRAME + 1, SAMPLES_PER_FRAME):
-            feed(pcm[k:k + SAMPLES_PER_FRAME] + room(SAMPLES_PER_FRAME))
+        for k in range(0, len(pcm), SAMPLES_PER_FRAME):
+            chunk = pcm[k:k + SAMPLES_PER_FRAME]
+            mic = room(SAMPLES_PER_FRAME)
+            mic[:len(chunk)] += chunk
+            feed(mic)
         who["user"] = False
 
     def wait(seconds=None, until_listening=False, limit=120.0):
@@ -159,7 +191,7 @@ def main() -> int:
             done = (frames - t0) / FPS
             if seconds is not None and done >= seconds:
                 return
-            if until_listening and tick.state == "listening" and done > 1.0:
+            if until_listening and tick.state == "listening" and not session.turn.in_speech and done > 1.0:
                 return
             if done > limit:
                 print("  (gave up waiting)")
@@ -173,7 +205,8 @@ def main() -> int:
         wait(1.5)
         play(barge)                # …and interrupts the answer
     wait(until_listening=True)
-    wait(1.0)
+    for _ in range(_tail_frames(voice_track, FPS)):
+        feed(room(SAMPLES_PER_FRAME))
 
     wall = time.time() - start
     enc.stdin.close()
