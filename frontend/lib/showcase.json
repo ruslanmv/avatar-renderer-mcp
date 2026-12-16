@@ -18,18 +18,18 @@
   {
     "id": "lesson",
     "title": "Lesson intro",
-    "language": "English (UK)",
-    "voice": "en-GB-SoniaNeural",
-    "script": "Today we'll look at how plants make their own food. They take in light, water and air, and turn them into the sugar they need to grow.",
+    "language": "German",
+    "voice": "de-DE-KatjaNeural",
+    "script": "Heute schauen wir uns an, wie Pflanzen ihre eigene Nahrung herstellen. Sie nehmen Licht, Wasser und Luft auf, und machen daraus den Zucker, den sie zum Wachsen brauchen.",
     "avatar": "educator",
     "video": "/showcase/lesson.mp4",
     "poster": "/showcase/lesson.jpg",
-    "seconds": 10.84,
+    "seconds": 14.4,
     "size": 720,
     "engine": "wav2lip_stream",
     "restore": "gfpgan",
     "device": "cpu",
-    "render_ms_per_frame": 938.9
+    "render_ms_per_frame": 1005.3
   },
   {
     "id": "creator",
@@ -46,21 +46,5 @@
     "restore": "gfpgan",
     "device": "cpu",
     "render_ms_per_frame": 781.7
-  },
-  {
-    "id": "brand",
-    "title": "Brand announcement",
-    "language": "German",
-    "voice": "de-DE-ConradNeural",
-    "script": "Guten Tag, und herzlich willkommen! Unsere neue Kollektion ist ab heute erhältlich, online und in allen Filialen. Wir freuen uns auf Ihren Besuch.",
-    "avatar": "brand",
-    "video": "/showcase/brand.mp4",
-    "poster": "/showcase/brand.jpg",
-    "seconds": 13.12,
-    "size": 720,
-    "engine": "wav2lip_stream",
-    "restore": "gfpgan",
-    "device": "cpu",
-    "render_ms_per_frame": 889.9
   }
 ]

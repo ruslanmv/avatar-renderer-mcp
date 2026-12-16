@@ -137,7 +137,7 @@ export default function Studio({
         <div className="mt-12 grid items-start gap-8 lg:grid-cols-[1fr_24rem]">
           <div className="space-y-6">
             <Step n={1} title="Choose a face">
-              <div className="grid grid-cols-3 gap-3 sm:grid-cols-5">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 {AVATARS.map((avatar) => {
                   const active = !avatarFile && avatar.id === sample.id;
                   return (
@@ -152,7 +152,7 @@ export default function Studio({
                     >
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img src={avatar.img} alt="" className="aspect-square w-full object-cover" loading="lazy" />
-                      <span className="block truncate px-2 py-2 text-xs font-medium text-slate-900 sm:px-3 sm:text-sm" title={avatar.desc}>
+                      <span className="block truncate px-3 py-2 text-sm font-medium text-slate-900" title={avatar.desc}>
                         {avatar.name}
                       </span>
                     </button>
@@ -172,7 +172,7 @@ export default function Studio({
                       <Upload className="h-6 w-6 text-slate-400" aria-hidden="true" />
                     )}
                   </span>
-                  <span className="block truncate px-2 py-2 text-xs font-medium text-slate-900 sm:px-3 sm:text-sm">
+                  <span className="block truncate px-3 py-2 text-sm font-medium text-slate-900">
                     {avatarFile ? avatarFile.name : 'Upload'}
                   </span>
                   <input

@@ -34,16 +34,14 @@ One still portrait and a short script each. The voice, the lip movement, the bli
 
 <table>
   <tr>
-    <td align="center" width="25%"><a href="frontend/public/showcase/welcome.mp4"><img src="frontend/public/showcase/welcome.jpg" alt="Product welcome" width="200"/></a></td>
-    <td align="center" width="25%"><a href="frontend/public/showcase/lesson.mp4"><img src="frontend/public/showcase/lesson.jpg" alt="Lesson intro" width="200"/></a></td>
-    <td align="center" width="25%"><a href="frontend/public/showcase/creator.mp4"><img src="frontend/public/showcase/creator.jpg" alt="Creator update" width="200"/></a></td>
-    <td align="center" width="25%"><a href="frontend/public/showcase/brand.mp4"><img src="frontend/public/showcase/brand.jpg" alt="Brand announcement" width="200"/></a></td>
+    <td align="center" width="33%"><a href="frontend/public/showcase/welcome.mp4"><img src="frontend/public/showcase/welcome.jpg" alt="Product welcome, in English" width="240"/></a></td>
+    <td align="center" width="33%"><a href="frontend/public/showcase/lesson.mp4"><img src="frontend/public/showcase/lesson.jpg" alt="Lesson intro, in German" width="240"/></a></td>
+    <td align="center" width="33%"><a href="frontend/public/showcase/creator.mp4"><img src="frontend/public/showcase/creator.jpg" alt="Creator update, in Spanish" width="240"/></a></td>
   </tr>
   <tr>
-    <td align="center"><b>Product welcome</b><br/>English (US) · 11 s</td>
-    <td align="center"><b>Lesson intro</b><br/>English (UK) · 11 s</td>
+    <td align="center"><b>Product welcome</b><br/>English · 11 s</td>
+    <td align="center"><b>Lesson intro</b><br/>German · 14 s</td>
     <td align="center"><b>Creator update</b><br/>Spanish · 11 s</td>
-    <td align="center"><b>Brand announcement</b><br/>German · 13 s</td>
   </tr>
 </table>
 
