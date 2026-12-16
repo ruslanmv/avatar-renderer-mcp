@@ -427,6 +427,10 @@ def report(results, out: Path, portrait, lines) -> None:
         rows.append(strip)
     cv2.imwrite(str(out / "crops.png"), np.vstack(rows))
     data = {name: {k: v for k, v in r.items() if k != "crops"} for name, r in results.items()}
+    try:                                          # inside the repository: relative, so a report names no home folder
+        portrait = Path(portrait).resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        portrait = Path(portrait).name
     (out / "report.json").write_text(json.dumps({"portrait": str(portrait), "lines": lines, "clips": data}, indent=1),
                                      encoding="utf-8")
     md = ["# Edge lab", "", f"Portrait: `{portrait}`", "",

@@ -85,6 +85,29 @@ generates its own head motion (`own_motion=True`) simply returns the frame from
 the delay the engine adds to every answer. Wav2Lip: 200 ms. FlashHead works in
 0.96 s chunks, Ditto in 0.2 s steps.
 
+`feed` must return exactly one frame per 40 ms of audio, numbered from 0, all
+one size. The session checks it; a breach is an `error` event, not a quietly
+shorter sentence.
+
+**What an engine can do.** Each engine states what it is opened on (`inputs`:
+`portrait`, `reference_video`), what its *model* generates (`motion_scope`:
+`face`, `head` or `upper_body`), its native rate and size, and `measured` —
+warm figures from a real run on named hardware, `None` until there is one.
+`live_registry.select(engine, motion_scope=, input_type=, commercial=)` returns
+an engine that meets the request or raises with the reason for each engine.
+There is no fallback to a lesser one, and a licence that is not known to allow
+commercial use blocks a commercial request.
+
+| Engine | Model generates | Available | Commercial |
+|---|---|---|---|
+| `wav2lip_stream` | `face` — a 96 px mouth; head and shoulders are the photograph warped by `presence.py` | yes | no (LRS2 weights) |
+| `flashhead` | `head` | no — adapter pending the bake-off | Lite no, Pro to verify |
+| `ditto` | `head` | no — adapter pending the bake-off | no as shipped |
+
+Nothing registered generates an upper body, so `scope=upper_body` is refused
+today. That is the honest state, and the gap the handoff
+(`docs/CLAUDE_HANDOFF_EFFICIENT_BODY_AVATAR.md`) is about.
+
 ### Performance direction — `app/live/direction.py`
 
 What the avatar does with its head and face comes from the sentence, not from a
@@ -253,6 +276,8 @@ same code runs behind a socket in real time and faster than real time in a test.
 - **Barge-in** drops everything queued, resets the engine, and records only what
   was actually said in the conversation history.
 - Provider failures become `error` events; nothing is swapped in silently.
+- `LiveSession(trace=True)` records every stage and every frame shown; see
+  *Measuring a conversation*.
 
 ### Providers — `app/live/providers.py`
 
@@ -279,6 +304,172 @@ there is no congestion control, no packet-loss concealment, and JPEG frames cost
 about 4.7 Mbit/s at 512 px (measured: 23 kB per frame). For the public internet, put the same session behind
 WebRTC (LiveKit or Pipecat both fit: the session only needs audio in and
 frames + audio out).
+
+## Measuring a conversation — fixtures, traces, checks
+
+The edge lab says how the mouth region looks. It does not say whether the lips
+move with the voice, whether the avatar is quiet while the user talks, whether
+anything below the chin moves, or how long anything takes — and the first demo
+was misread for exactly that reason (one mixed sound track, a closed mouth, and
+no way to tell listening from failing). Three pieces close that gap.
+
+### Fixed conversations — `app/live/fixtures.py`
+
+| Fixture | What it is for |
+|---|---|
+| `natural15` | A natural ~15 s answer with pauses, lip closures (m, b, p) and quiet words |
+| `long60` | A one-minute answer: stability, seams, sustained speed, stalls |
+| `listen_only` | The user talks for ~12 s: what the avatar does while it listens |
+| `barge_in` | The user interrupts a long answer |
+
+The text lives in the repository; the audio does not. `python -m app.live.fixtures`
+synthesises every sentence once into `output/fixtures/` (gitignored) and writes
+their SHA-256 to `manifest.json`; `providers.FrozenTTS` then returns the same
+samples to every run and every engine, and each run records the checksums it
+used. Copy that folder to compare on another machine — do not regenerate it.
+Portraits: `professional` (glasses, closed mouth), `educator` (glasses, open
+smile, busy background), `creator` (smile with teeth). All three are
+head-and-shoulders. **There is no waist-up portrait or reference video with
+visible hands**, and one can only be added with the consent of the person in it;
+until then nothing measured here says anything about arms or hands
+(`fixtures.MISSING`).
+
+### The trace — `LiveSession(trace=True)`
+
+```bash
+python -m app.live.fixtures                      # once: freeze the audio
+python scripts/live_demo.py --fixture natural15 --engine-opt restore=off \
+    --out output/phase0/natural15_v3.mp4 --trace-dir output/phase0/natural15_v3
+```
+
+`--trace-dir` writes, next to the recording:
+
+| File | Content |
+|---|---|
+| `user.wav`, `avatar.wav` | The two voices, **separately**, both starting at video frame 0 (frame *i* = samples *i*·640 at 16 kHz and *i*·960 at 24 kHz) |
+| `mixed.wav` | What the mp4 plays |
+| `timeline.jsonl` | One record per event, on one monotonic clock: `turn_start`, `asr`, `llm_first_token`, `tts` (with planning time), `render` (frames expected and delivered, first/last frame, cold or warm, gaps between frames, tone and cues), `present` (every output frame: sentence, frame number, time in the queue, cost of `present`, queue depth, sample positions, stall kind), `barge_in`, `turn_end`, `error`, and the user's speech in microphone samples |
+| `run.json` | Engine, options and variant, fixture, hardware, commit, clock, audio checksums, the summary below, per-turn metrics |
+
+The session now enforces the frame contract: a sentence of *n* frames of audio
+must come back as exactly *n* frames numbered 0…*n*−1 of one size. Fewer, more,
+or out of order is an `error` event and the reply stops — it used to end the
+sentence quietly. `app/live/trace.py` reduces a trace to the figures the product
+is judged on (`summarise`): engine time from audio ready to first frame (cold
+and warm apart), render cost and frames per second, end of user speech to
+audible reply and interruption to silence (both counted on the microphone
+clock), stalls, and whether every frame was shown with the audio it was made for.
+
+### Conversation checks — `app/live/qa.py`
+
+Run by the edge lab on every clip (`&trace=<dir>` tells it whose voice is where)
+and by the bake-off on every render (`conversation` in the result JSON):
+
+```bash
+python scripts/edge_lab.py --out output/phase0/lab \
+  --clip "natural15=video:output/phase0/natural15_v3.mp4?source=notebook_assets/avatars/professional.png&trace=output/phase0/natural15_v3" \
+  --clip "reference=video:output/live_demo/demo_fixed.mp4"
+python scripts/edge_lab.py --fixture natural15 --clip v3=live:wav2lip_stream?restore=off \
+                           --clip v4=live:wav2lip_stream?restore=gfpgan      # two variants, identical samples
+```
+
+| Check | How | Verdict |
+|---|---|---|
+| lips | Mouth change per frame beyond the forehead's, in frames where the **avatar's audio** has speech; mouth opening against loudness (r, and the offset in ms) | fail below 1.0 grey levels or r < 0.2 |
+| listening | The same mouth measure in frames where the **user's audio** has speech | fail above 0.6 |
+| head vs torso, torso bends, slides | Tracked points: the head against the torso's own motion, how far torso points are from where a rigid torso would put them, and the motion of the whole person — % of face width | — |
+| body | Fails when nothing moves relative to the torso. Passes **only** on joints: an elbow or wrist seen by a pose model travelling ≥ 8 % of shoulder width against the shoulders | pass / fail / not judged |
+| background, seam, last/first | Drift of tracked background points; frame change at sentence starts against an ordinary frame of speech; sharpness of the last ten seconds against the first | — |
+
+Rules: speech comes from the audio, never from how the mouth looks (without any
+audio the old guess is used and labelled `mouth_proxy`, and the lip verdict is
+withheld). A value that cannot be measured is `null` with its reason under
+`unavailable` and prints as `n/a` — never 0, never a pass. Sliding or warping a
+photograph is motion but not articulation, so the body check cannot pass without
+joints. Joints need `pip install mediapipe` and
+`POSE_LANDMARKER_TASK=<pose_landmarker_full.task>`; identity needs a
+face-embedding model (not installed); preference needs people (`--ratings`).
+The lip offset is a proxy (an opening mouth leads its sound), good for comparing
+clips on the same audio, not a SyncNet measurement.
+
+### Baseline on the development laptop (16 CPU cores, no GPU; 2026-12-16)
+
+Not a GPU benchmark: no GPU server was configured when this was measured, so
+every GPU gate of the handoff is still open. This is the legacy engine on a
+CPU, measured with the tools above so that the next engine has something exact
+to be compared with.
+
+Live path at real-time pace, `wav2lip_stream` with `restore=off`, faster-whisper
+`base` on the CPU, portrait `professional`. The reply is scripted and the voice
+comes from the frozen cache, so **these latencies contain no language-model and
+no voice-service time** — a real conversation is slower by both.
+
+| Fixture | Sentences | Audio ready → first frame: cold / warm p50 / warm p95 | Render, warm | End of user speech → reply heard | Stalled mid-sentence | Waiting between sentences | Every frame with its audio |
+|---|---|---|---|---|---|---|---|
+| `natural15` | 4 | 493 / 540 / 621 ms | 47.7 ms/frame = 21.2 fps | 2.81 s | 0 | 68 frames | yes |
+| `listen_only` | 2 | 609 / 492 / 492 ms (one warm sentence) | 55.0 ms/frame = 18.2 fps | 3.44 s | 0 | 10 frames | yes |
+| `barge_in` | 5 | 583 / 307 / 351 ms | 50.1 ms/frame = 22.6 fps | 2.52 s, 2.13 s | 0 | 12 frames | yes |
+| `long60` | 14 | 509 / 458 / 633 ms | 48.4 ms/frame = 20.4 fps | 2.99 s | 0 | 301 frames (12 s) | yes |
+
+The interruption stopped the old answer 272 ms after the user began to speak
+(one sample) and no frame of it was shown afterwards. `present` (the presence
+warp) costs 10–14 ms per frame, 17–24 ms at the 99th percentile, on the same
+CPU the engine renders on — which is why the engine manages 30 ms per frame
+alone in the lab and 48 in a conversation.
+
+Conversation checks (`n/a` = not measured, never a pass):
+
+| Clip | lips | Mouth, avatar speaking | lip↔voice r | Offset | Mouth, user speaking | listening | Head vs torso | Torso bends | Slides | body |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `natural15`, recorded turn | pass | 6.13 | 0.73 | −83 ms | 0.15 | pass | 5.6 % | 0.07 % | 2.9 % | n/a |
+| `listen_only` | pass | 5.72 | 0.79 | n/a (2.6 s of speech) | 0.13 | pass | 3.0 % | 0.06 % | 1.7 % | n/a |
+| `barge_in` | pass | 4.29 | 0.75 | n/a (3 s of speech) | 0.33 | pass | 4.0 % | 0.08 % | 2.7 % | n/a |
+| `long60` | pass | 6.14 | 0.63 | −76 ms | 0.08 | pass | 7.5 % | 0.08 % | 3.2 % | n/a |
+| v3, the `natural15` answer in the lab | pass | 6.63 | 0.67 | −81 ms | – | n/a | 6.9 % | 0.05 % | 2.7 % | n/a |
+| v4, the same samples | pass | 6.16 | 0.67 | −81 ms | – | n/a | 6.9 % | 0.05 % | 2.7 % | n/a |
+| Generated reference (`demo_fixed.mp4`, other speech) | pass | 9.09 | 0.49 | −160 ms | – | n/a | 22.7 % | 4.56 % | 8.8 % | n/a |
+
+- **The body is rigid, and now there is a number for it.** Our torso deforms by
+  0.05–0.08 % of the face width — it moves as one piece — against 4.6 % in the
+  generated reference; the head moves 3–7.5 % against the torso where the
+  reference moves 22.7 %. Warping the photograph further would raise the second
+  figure and leave the first where it is.
+- Lips and listening pass: the mouth moves with the avatar's own voice and rests
+  (0.08–0.33) while the user talks — the first demo's "lip-sync failure" during
+  the question was the avatar listening.
+- The pose model sees the nose and both shoulders in every frame and no elbow
+  or wrist in any clip, so `body` is not judged anywhere. It cannot be until
+  there is waist-up material.
+- Over the minute of `long60` nothing drifts: per ten seconds the mouth activity
+  stays between 5.7 and 6.8 and the face sharpness between 221 and 230.
+- v4 against v3 on identical samples: lip edge 0.74 → 0.77, purple pixels
+  0.12 % → 0, chin 0.72 → 0.71, at 1587 ms per frame against 30 (the machine
+  was busy; 1048 when idle). Motion and lip figures are the same, as they must be.
+- The legacy mouth gate was suspected of closing the mouth on quiet words. On
+  the fixtures it does so on 2 of 1675 speech frames (0.1 %); a word under 12 %
+  of the loudest frame would be closed, and a test now pins the range that is safe.
+
+Against the handoff's gates (16 GB GPU targets; measured here on a CPU):
+
+| Gate | Target | Measured | Status |
+|---|---|---|---|
+| Warm throughput | ≥ 30 fps for 60 s | 20.4 fps over `long60` | not met on CPU; GPU not measured |
+| Warm render cost | ≤ 33 ms/frame | 48 ms mean, 54 ms p95 (30 ms engine alone) | not met on CPU; GPU not measured |
+| VRAM | ≤ 12 GiB | – | not measured: no GPU |
+| Audio ready → first frame, warm | p95 ≤ 800 ms | 351–633 ms, worst 730 ms | met on CPU by the legacy engine |
+| End of user speech → reply | p50 ≤ 2 s | 2.1–3.4 s without model or voice time | not met |
+| Interruption | p95 ≤ 500 ms, no stale output | 272 ms, 0 stale frames, one sample | met once; a p95 needs more runs |
+| Mid-sentence underruns | 0 in 60 s | 0 — with 12 s of waiting between sentences | met, by an engine slower than real time |
+| A/V sync | median ≤ 40 ms | not measurable here; the proxy reads −76…−83 ms (reference −160 ms) | not measured: needs a SyncNet-class estimator |
+| Body articulation | visible, independent | torso rigid; no joints in frame | not met |
+| Human preference over v4 | ≥ 80 % | – | not run |
+| 60 s stability | no drift | sharpness last/first 0.96 | met by the legacy engine |
+
+Open, and why: the GPU bake-off (`python scripts/bakeoff.py --branch <branch> --setup`)
+needs `COLAB_GPU_URL` and `COLAB_GPU_TOKEN`, which were not set; no engine has
+been selected and none of FlashHead, Ditto or EchoMimicV3 has run. Body and hand
+quality need a consented waist-up photograph or reference video. Identity needs a
+face-embedding model, A/V sync a SyncNet-class one, preference people.
 
 ## Measured on the development laptop (CPU only, no GPU)
 
@@ -378,6 +569,8 @@ today is cleared for commercial use.
 | `LIVE_MAX_SESSIONS` | 2 | Concurrent conversations (each holds a model). |
 | `LIVE_PORTRAIT_DIR` | `notebook_assets/avatars` | The only portraits a client can ask for, by name. |
 | `LIVE_ENGINE` | first available | Live engine name. |
+| `LIVE_MOTION_SCOPE` | `face` | The least a session may ask of an engine's model: `face`, `head` or `upper_body`. A client can raise it with `?scope=`, not lower it. |
+| `LIVE_COMMERCIAL` | off | `1`: every session must use an engine cleared for commercial use (a client can also ask with `?commercial=1`). With the engines available today that refuses every session. |
 | `LIVE_RESTORE` | `auto` | Mouth restoration for `wav2lip_stream`: `off`, `gfpgan`, or `auto` (on only with CUDA). About 1.2 s per frame on a laptop CPU. |
 | `LIVE_MAX_SIDE` / `LIVE_JPEG_QUALITY` | 512 / 80 | Size and quality of frames sent. |
 | `LIVE_GREETING` | none | Said by the avatar when a session opens. |
