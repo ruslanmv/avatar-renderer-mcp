@@ -115,6 +115,28 @@ See [`COLAB_SETUP.md`](COLAB_SETUP.md).
 
 ---
 
+## Live avatar — talk to it (new in 0.2.0)
+
+A conversation mode next to the offline renderer: you speak, the avatar listens,
+answers in a voice with moving lips, and can be interrupted.
+
+```bash
+pip install -r requirements-live.txt
+python -m app.live.server --port 8765      # open http://127.0.0.1:8765/live
+python scripts/live_demo.py                # or record one conversation turn to an mp4
+python scripts/edge_lab.py                 # measure mouth edges: engines and recordings side by side
+```
+
+Turn-taking with barge-in, sentence-by-sentence replies, head motion and
+expression that follow what each sentence says, breathing, blinks, and per-turn
+latency figures are in. The mouth is still the Wav2Lip model, with an optional
+restoration pass for crisp lips (`LIVE_RESTORE`, real time only on a GPU);
+SoulX-FlashHead and Ditto are being compared on a GPU before one of them
+becomes the live engine. Design, measurements and limits:
+[`docs/LIVE_AVATAR.md`](docs/LIVE_AVATAR.md).
+
+---
+
 ## 10 Enhancement Modules
 
 <img src="docs/enhancements-banner.svg" alt="Enhancement Modules" width="800"/>
@@ -252,6 +274,7 @@ your own environment.
 
 | Document | Description |
 |---|---|
+| [LIVE_AVATAR.md](docs/LIVE_AVATAR.md) | Live conversation mode — design, how to run it, measured latency, what is missing |
 | [ENHANCEMENTS.md](docs/ENHANCEMENTS.md) | All 10 enhancement modules — usage, API, and custom extensions |
 | [QUALITY_MODES.md](docs/QUALITY_MODES.md) | Rendering modes comparison and configuration |
 | [SETUP_GUIDE.md](docs/SETUP_GUIDE.md) | Detailed installation and setup instructions |

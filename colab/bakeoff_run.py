@@ -16,6 +16,15 @@ Candidates
                        strict contract and quality gate apply as in production).
     echomimic3_flash   EchoMimicV3-Flash (antgroup/echomimic_v3), run with the
                        repo's own infer_flash.py and the flags of its run_flash.sh.
+    flashhead_lite     SoulX-FlashHead 1.3B, Lite weights (Soul-AILab/SoulX-FlashHead),
+    flashhead_pro      and Pro weights — the repo's own generate_video.py.
+    ditto              Ditto (antgroup/ditto-talkinghead), PyTorch backend, the
+                       repo's own inference.py.
+
+The last three are the streaming candidates for the live avatar (app/live): they
+generate head motion, blinks and expression themselves, in chunks of about a
+second (FlashHead) or 0.2 s (Ditto). Here they are run offline, on the same
+inputs as everything else, to judge the picture before writing a live adapter.
 
 EchoMimicV3-Flash notes (verified against the upstream script):
   • infer_flash.py renders ONE window of at most --video_length frames (81 by
@@ -27,7 +36,24 @@ EchoMimicV3-Flash notes (verified against the upstream script):
   • The stock script reloads all weights (~25 GB) for every window, so the wall
     time here is an UPPER bound for a warm worker; per-window times are recorded.
 
-Setup (repo + venv + weights): scripts/colab_gpu_setup.sh … echomimic3
+SoulX-FlashHead notes (verified against the upstream script):
+  • Output is always 512×512 at 25 fps; the portrait is resized and centre-cropped.
+  • generate_video.py must run from the repo root, exits 0 even when its ffmpeg
+    mux fails, and compiles the model at start-up, so the wall time of a short
+    clip is dominated by loading + compiling. `--audio_encode_mode stream` is
+    used: it is the code path a live session would run.
+  • Licences differ per variant: Lite uses the LTX-Video 0.9 VAE (research /
+    non-commercial); Pro uses the Wan 2.1 VAE (Apache-2.0). See app/compliance.py.
+
+Ditto notes:
+  • The PyTorch backend is used (the TensorRT engines upstream ships need an
+    Ampere+ GPU and TensorRT 8.6, which Colab's Python cannot install). It is
+    slower than the TensorRT path, so its speed here is a LOWER bound.
+  • Output keeps the portrait's resolution. inference.py ignores ffmpeg errors.
+  • The model repo bundles InsightFace detectors (non-commercial research use).
+
+Setup (repo + venv + weights): scripts/colab_gpu_setup.sh … echomimic3 | flashhead |
+flashhead_pro | ditto
 """
 from __future__ import annotations
 
@@ -51,6 +77,18 @@ EM_MODELS = MODEL_ROOT / "echomimic3"
 EM_BASE = EM_MODELS / "Wan2.1-Fun-V1.1-1.3B-InP"
 EM_WAV2VEC = EM_MODELS / "chinese-wav2vec2-base"
 EM_TRANSFORMER = EM_MODELS / "flash" / "transformer" / "diffusion_pytorch_model.safetensors"
+
+FH_REPO = EXT_DEPS / "SoulX-FlashHead"
+FH_MODELS = MODEL_ROOT / "flashhead"
+FH_CKPT = FH_MODELS / "SoulX-FlashHead-1_3B"
+FH_WAV2VEC = FH_MODELS / "wav2vec2-base-960h"
+
+DT_REPO = EXT_DEPS / "ditto-talkinghead"
+DT_MODELS = MODEL_ROOT / "ditto"
+DT_DATA = DT_MODELS / "ditto_pytorch"
+DT_CFG = DT_MODELS / "ditto_cfg" / "v0.4_hubert_cfg_pytorch.pkl"
+
+MODEL_CANDIDATES = ("echomimic3_flash", "flashhead_lite", "flashhead_pro", "ditto")
 
 
 # ── measurement helpers ──────────────────────────────────────────────────────
@@ -267,10 +305,140 @@ def run_echomimic3_flash(args, audio: Path, out: Path, work: Path) -> dict:
             "repo_commit": commit, "python": str(py)}
 
 
+def _has_weights(folder: Path) -> bool:
+    """A model folder counts as downloaded when it holds a file of 50 MB or more."""
+    try:
+        return any(f.is_file() and f.stat().st_size >= 50 * 2**20 for f in Path(folder).rglob("*"))
+    except OSError:
+        return False
+
+
+def _venv_python(repo: Path) -> Path:
+    py = repo / ".venv" / "bin" / "python"
+    return py if py.exists() else Path(sys.executable)
+
+
+def _repo_commit(repo: Path):
+    try:
+        return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip() or None
+    except Exception:
+        return None
+
+
+def mux_same_audio(video: Path, audio: Path, out: Path) -> None:
+    """Replace whatever audio the tool muxed with the audio every candidate was given."""
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-i", audio,
+         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+         "-shortest", "-movflags", "+faststart", out])
+
+
+def _first_video(*paths: Path):
+    """The first path that is a non-empty file (the tool's output, else its video-only temp)."""
+    for p in paths:
+        if p.exists() and p.stat().st_size > 0:
+            return p
+    return None
+
+
+def flashhead_ready(model_type: str = "lite") -> list:
+    """Missing prerequisites (empty list = ready)."""
+    need = {
+        "repo (generate_video.py)": (FH_REPO / "generate_video.py").exists(),
+        "repo config (flash_head/configs/infer_params.yaml)":
+            (FH_REPO / "flash_head" / "configs" / "infer_params.yaml").exists(),
+        "audio encoder (wav2vec2-base-960h/config.json)": (FH_WAV2VEC / "config.json").exists(),
+        "audio encoder weights (wav2vec2-base-960h)": _has_weights(FH_WAV2VEC),
+    }
+    if model_type == "lite":
+        need["Lite transformer (Model_Lite)"] = _has_weights(FH_CKPT / "Model_Lite")
+        need["Lite VAE (VAE_LTX)"] = _has_weights(FH_CKPT / "VAE_LTX")
+    else:
+        need["Pro transformer (Model_Pro)"] = _has_weights(FH_CKPT / "Model_Pro")
+        need["Pro VAE (VAE_Wan/Wan2.1_VAE.pth)"] = (FH_CKPT / "VAE_Wan" / "Wan2.1_VAE.pth").exists()
+    return [k for k, ok in need.items() if not ok]
+
+
+def run_flashhead(model_type: str, args, audio: Path, out: Path, work: Path) -> dict:
+    missing = flashhead_ready(model_type)
+    if missing:
+        setup = "flashhead" if model_type == "lite" else "flashhead_pro"
+        raise RuntimeError(
+            f"SoulX-FlashHead ({model_type}) is not set up — run POST /setup "
+            f"{{\"engines\":[\"{setup}\"]}}. Missing: " + "; ".join(missing))
+    py = _venv_python(FH_REPO)
+    ref = work / ("ref" + Path(args.image).suffix.lower())
+    shutil.copy(args.image, ref)
+    made = work / "flashhead.mp4"            # must end in .mp4; its folder must exist
+    # --use_face_crop is deliberately absent: upstream declares it type=bool, so
+    # ANY value (even "False") would switch it on.
+    run([py, "generate_video.py",
+         "--ckpt_dir", FH_CKPT, "--wav2vec_dir", FH_WAV2VEC,
+         "--model_type", model_type,
+         "--cond_image", ref, "--audio_path", audio,
+         "--audio_encode_mode", "stream",
+         "--base_seed", args.seed,
+         "--save_file", made],
+        cwd=str(FH_REPO))                    # it opens flash_head/configs/… relative to the cwd
+    video = _first_video(made, work / "flashhead_tmp.mp4")
+    if video is None:
+        raise RuntimeError("generate_video.py exited 0 but wrote no video "
+                           "(it does not report its own ffmpeg failures)")
+    mux_same_audio(video, audio, out)
+    return {"model_type": model_type, "seed": args.seed, "audio_encode_mode": "stream",
+            "native_size": 512,
+            "license": ("research / non-commercial (LTX-Video 0.9 VAE)" if model_type == "lite"
+                        else "Apache-2.0 (code, Pro weights, Wan 2.1 VAE)"),
+            "timing_note": "wall time includes loading the weights and torch.compile at start-up; "
+                           "a warm worker pays that once",
+            "repo_commit": _repo_commit(FH_REPO), "python": str(py)}
+
+
+def ditto_ready() -> list:
+    """Missing prerequisites (empty list = ready)."""
+    models = DT_DATA / "models"
+    aux = DT_DATA / "aux_models"
+    need = {"repo (inference.py)": DT_REPO / "inference.py", "config pickle": DT_CFG}
+    for name in ("appearance_extractor", "decoder", "lmdm_v0.4_hubert", "motion_extractor",
+                 "stitch_network", "warp_network"):
+        need[f"model {name}.pth"] = models / f"{name}.pth"
+    for name in ("det_10g.onnx", "2d106det.onnx", "landmark203.onnx",
+                 "hubert_streaming_fix_kv.onnx", "face_landmarker.task"):
+        need[f"aux model {name}"] = aux / name
+    return [f"{k}: {v}" for k, v in need.items() if not Path(v).exists()]
+
+
+def run_ditto(args, audio: Path, out: Path, work: Path) -> dict:
+    missing = ditto_ready()
+    if missing:
+        raise RuntimeError(
+            "Ditto is not set up — run POST /setup {\"engines\":[\"ditto\"]}. "
+            "Missing: " + "; ".join(missing))
+    py = _venv_python(DT_REPO)
+    ref = work / ("ref" + Path(args.image).suffix.lower())
+    shutil.copy(args.image, ref)
+    made = work / "ditto.mp4"                # upstream needs a path WITH a folder part
+    run([py, "inference.py",
+         "--data_root", DT_DATA, "--cfg_pkl", DT_CFG,
+         "--audio_path", audio, "--source_path", ref, "--output_path", made],
+        cwd=str(DT_REPO))
+    video = _first_video(made, Path(str(made) + ".tmp.mp4"))
+    if video is None:
+        raise RuntimeError("inference.py exited 0 but wrote no video "
+                           "(it ignores ffmpeg errors; a portrait with no detectable face also ends here)")
+    mux_same_audio(video, audio, out)
+    return {"backend": "pytorch",
+            "license": "code Apache-2.0; bundled InsightFace detectors are non-commercial research only",
+            "timing_note": "PyTorch backend: slower than upstream's TensorRT path, and the wall "
+                           "time includes loading the models",
+            "repo_commit": _repo_commit(DT_REPO), "python": str(py)}
+
+
 # ── main ─────────────────────────────────────────────────────────────────────
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run one bake-off candidate.")
-    ap.add_argument("--candidate", required=True, help="echomimic3_flash | engine:<name>")
+    ap.add_argument("--candidate", required=True,
+                    help=" | ".join(MODEL_CANDIDATES) + " | engine:<name>")
     ap.add_argument("--image", required=True)
     ap.add_argument("--audio", required=True)
     ap.add_argument("--out", required=True)
@@ -304,6 +472,10 @@ def main() -> int:
             if args.candidate == "echomimic3_flash":
                 result["run"] = run_echomimic3_flash(args, audio, out, work)
                 seam_frames = result["run"]["seam_frames"]
+            elif args.candidate in ("flashhead_lite", "flashhead_pro"):
+                result["run"] = run_flashhead(args.candidate.split("_", 1)[1], args, audio, out, work)
+            elif args.candidate == "ditto":
+                result["run"] = run_ditto(args, audio, out, work)
             elif args.candidate.startswith("engine:"):
                 result["run"] = run_engine(args.candidate.split(":", 1)[1], args, audio, out)
             else:

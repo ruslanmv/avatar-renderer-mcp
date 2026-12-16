@@ -18,7 +18,7 @@ License: Apache-2.0
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __author__ = "Ruslan Magana Vsevolodovna"
 __email__ = "contact@ruslanmv.com"
 __license__ = "Apache-2.0"

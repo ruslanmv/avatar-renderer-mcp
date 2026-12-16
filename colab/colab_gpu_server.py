@@ -64,11 +64,13 @@ _KNOWN_ENGINES = {"auto", "simple", "wav2lip_fast", "wav2lip_raw", "wav2lip_band
                   "fullface", "wav2lip", "diff2lip", "musetalk", "latentsync"}
 _SETUP_ALLOWED = {"musetalk", "diff2lip", "latentsync", "liveportrait",
                   "emotion", "eye_gaze", "hallo3", "cosyvoice", "viseme", "gesture",
-                  "echomimic3"}
+                  "echomimic3", "flashhead", "flashhead_pro", "ditto"}
 # Bake-off candidates that are NOT production engines (see colab/bakeoff_run.py).
 # Production engines are addressed as "engine:<name>" and checked against
 # _KNOWN_ENGINES.
-_BAKEOFF_MODELS = {"echomimic3_flash"}
+_BAKEOFF_MODELS = {"echomimic3_flash", "flashhead_lite", "flashhead_pro", "ditto"}
+# Setup targets that download many GB of weights and need the long timeout.
+_SETUP_HEAVY = {"echomimic3", "flashhead", "flashhead_pro", "ditto"}
 _PORTRAIT_DIR = REPO_DIR / "notebook_assets" / "avatars"   # bundled test portraits
 _CLIP_ID = re.compile(r"^[a-z0-9_-]{1,40}$")
 
@@ -159,7 +161,7 @@ class SetupReq(BaseModel):
 
 
 class BakeoffReq(BaseModel):
-    candidate: str                     # "echomimic3_flash" | "engine:<name>"
+    candidate: str                     # a name in _BAKEOFF_MODELS | "engine:<name>"
     quality_mode: str = "high_quality" # tier for engine:<name> candidates
     portrait: Optional[str] = None     # bare file name in notebook_assets/avatars
     image_path: Optional[str] = None   # else a file already inside INPUT_DIR
@@ -278,8 +280,8 @@ def setup(req: SetupReq, x_colab_token: Optional[str] = Header(None)):
     if not script.exists():
         raise HTTPException(500, "scripts/colab_gpu_setup.sh missing — pull the branch first")
     argv = ["bash", str(script), "1" if req.core_weights else "0", *req.engines]
-    # EchoMimicV3 pulls ~25 GB of weights; give it longer than the others.
-    _run_argv_async(job, argv, timeout=5400 if "echomimic3" in req.engines else 2400)
+    # The bake-off models pull 2–25 GB of weights each; give them longer than the others.
+    _run_argv_async(job, argv, timeout=5400 if _SETUP_HEAVY & set(req.engines) else 2400)
     return {"job_id": job["job_id"], "status": "running"}
 
 

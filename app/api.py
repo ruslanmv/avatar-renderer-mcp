@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import uuid
@@ -83,7 +84,7 @@ from .render import render as run_render  # noqa: E402
 # ───────────────────────── FastAPI setup ────────────────────────────────── #
 app = FastAPI(
     title="avatar-renderer-svc",
-    version="0.1.0",
+    version="0.2.0",
     description="Generate a lip-synced avatar video (REST façade)",
 )
 
@@ -113,6 +114,19 @@ if _STATIC_DIR.is_dir():
         if index.exists():
             return HTMLResponse(index.read_text())
         return HTMLResponse("<h1>Avatar Renderer MCP</h1><p>API is running. Visit <a href='/docs'>/docs</a></p>")
+
+# ───────────────── Live (conversational) avatar — opt-in ─────────────────── #
+# GET /live (page), WS /live/ws. Off by default: it opens a model per connection
+# and has its own access control (LIVE_TOKEN), separate from AUTH_ENABLED.
+# See docs/LIVE_AVATAR.md; `python -m app.live.server` runs it on its own.
+if os.getenv("LIVE_ENABLED", "").strip().lower() in ("1", "true", "yes", "on"):
+    try:
+        from .live.server import router as _live_router
+
+        app.include_router(_live_router)
+        log.info("Live avatar mounted at /live")
+    except Exception as exc:  # optional feature: never stop the REST API from starting
+        log.warning("Live avatar endpoints not mounted: %s", exc)
 
 WORK_ROOT = Path("/tmp/avatar-jobs")
 WORK_ROOT.mkdir(parents=True, exist_ok=True)

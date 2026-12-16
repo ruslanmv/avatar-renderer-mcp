@@ -22,6 +22,32 @@ In-process engines (run on ZeroGPU/CPU): `simple`, `wav2lip_fast`, `wav2lip_raw`
 `wav2lip_band`, `fullface`. Pipeline engines (need repos + weights + GPU):
 `diff2lip`, `musetalk`, `latentsync`, `wav2lip`.
 
+## Live avatar (`app/live/`, since 0.2.0)
+
+Conversation mode: microphone in, talking avatar out. See `docs/LIVE_AVATAR.md`.
+
+- `contract.py` — live engine contract (`feed` = model, ahead of playback; `present` =
+  display clock) and `live_registry`. Built in: `wav2lip_stream`. `flashhead` and `ditto`
+  are registered but unavailable until the bake-off picks one.
+- `session.py` — `LiveSession.step(mic)`: turn detection → ASR → LLM → TTS → engine, with
+  barge-in and a playout buffer. The microphone is the clock; tests run it with
+  `threaded=False` and fake providers (`tests/test_live.py`).
+- `direction.py` — per sentence, what the words call for (tone tag from the LLM or rules;
+  nod / shake / beat / question cues timed from TTS word boundaries). Engine-neutral: passed
+  to `feed(direction=)` and `perform()`. Motion must come from here, not from timers.
+- `presence.py` (posture, breathing, painted blinks, gaze, tone), `turn.py` (end of turn), `providers.py`
+  (faster-whisper, Claude, edge-tts), `server.py` (`/live` page + `/live/ws`).
+- Run: `python -m app.live.server`, or `LIVE_ENABLED=1` to mount it in `app/api.py`.
+  Demo recording: `python scripts/live_demo.py`. Extra packages: `requirements-live.txt`.
+- Mouth restoration (`restore=off|auto|gfpgan`, env `LIVE_RESTORE`, default `auto` = only on CUDA):
+  GFPGAN redraws the composed mouth; only where the mouth step changed the photo is kept. About
+  1 s/frame on CPU, so on CPU it is for recordings and the lab, not for conversation.
+- Edge bench: `python scripts/edge_lab.py --clip name=live:<engine>?opt=val --clip name=video:<file>`
+  (also `offline:<method>`) → `output/edge_lab/report.md` + `crops.png`. Use it before and after any
+  change to compositing; judge edges by its numbers and close-ups, not by eye on a full frame.
+- A provider or engine that fails is reported as an `error` event — same honesty rule as
+  the strict tiers; do not swap in a stand-in silently.
+
 ## Rules
 
 - Premium/strict tiers must not fall back to `simple`/Wav2Lip silently. Keep the
@@ -52,8 +78,9 @@ scripts/claude_colab_client.sh DOWNLOAD /artifact/<name> /tmp/out.mp4
 
 Engine bake-off (same allowlisted endpoints, plus `POST /bakeoff/run`; see
 `docs/COLAB_GPU_TESTING.md`): `python scripts/bakeoff.py --branch <branch> --setup`
-renders the fixed test set with EchoMimicV3-Flash and the current engines and
-writes `bakeoff_out/report.md`. Restart the notebook's server cell after pulling
+renders the fixed test set with EchoMimicV3-Flash, SoulX-FlashHead Lite, Ditto and the
+current engines and writes `bakeoff_out/report.md` (`flashhead_pro` is opt-in via
+`--candidates`). Setup names: `echomimic3`, `flashhead`, `flashhead_pro`, `ditto`. Restart the notebook's server cell after pulling
 a change to `colab/colab_gpu_server.py`.
 
 Typical loop: edit → commit/push branch → `/git/pull` → `/setup` (once) →

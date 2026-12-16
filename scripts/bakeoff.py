@@ -9,11 +9,17 @@ Colab GPU, downloads every video, and writes one comparison report:
     <out-dir>/report.json    everything, machine-readable
     <out-dir>/<portrait>__<clip>__<candidate>.mp4   ← watch these; metrics are proxies
 
-Candidates (default): EchoMimicV3-Flash against what ships today.
+Candidates (default): the new-engine candidates against what ships today.
     echomimic3_flash        the proposed single-stage engine (colab/bakeoff_run.py)
+    flashhead_lite          SoulX-FlashHead Lite — streaming candidate for the live avatar
+                            (research / non-commercial weights)
+    ditto                   Ditto — streaming candidate for the live avatar
+                            (bundled detectors are non-commercial)
     engine:wav2lip_fast     today's default on the ZeroGPU Space
     engine:fullface         today's "natural" variant (head warp + blink overlay)
     engine:musetalk         today's premium pipeline (skipped if not installed)
+Opt-in:  --candidates …,flashhead_pro   SoulX-FlashHead Pro, the Apache-2.0 variant
+                                        (6.5 GB more weights, slower than Lite)
 
 Only the server's allowlisted endpoints are used (/ping /health /engines
 /git/pull /setup /upload /bakeoff/run /jobs /artifact /logs). Pure stdlib, so it
@@ -78,10 +84,23 @@ CLIPS = {
     },
 }
 
-DEFAULT_CANDIDATES = ["echomimic3_flash", "engine:wav2lip_fast", "engine:fullface", "engine:musetalk"]
-SETUP_FOR = {"echomimic3_flash": "echomimic3", "engine:musetalk": "musetalk",
+DEFAULT_CANDIDATES = ["echomimic3_flash", "flashhead_lite", "ditto",
+                      "engine:wav2lip_fast", "engine:fullface", "engine:musetalk"]
+SETUP_FOR = {"echomimic3_flash": "echomimic3", "flashhead_lite": "flashhead",
+             "flashhead_pro": "flashhead_pro", "ditto": "ditto", "engine:musetalk": "musetalk",
              "engine:latentsync": "latentsync", "engine:diff2lip": "diff2lip"}
 UA = "avatar-bakeoff/1.0"
+# What each candidate may be used for (app/compliance.py is the source of truth
+# for production engines; these are the bake-off-only models).
+LICENSE_NOTES = {
+    "echomimic3_flash": "Apache-2.0 (code and weights, per upstream)",
+    "flashhead_lite": "code Apache-2.0; Lite needs the LTX-Video 0.9 VAE — research / non-commercial only",
+    "flashhead_pro": "Apache-2.0 (code, Pro weights, Wan 2.1 VAE)",
+    "ditto": "code Apache-2.0; the model repo bundles InsightFace detectors — non-commercial research only",
+    "engine:wav2lip_fast": "Wav2Lip weights trained on LRS2 — research / personal only",
+    "engine:fullface": "Wav2Lip weights trained on LRS2 — research / personal only",
+    "engine:musetalk": "MIT",
+}
 
 
 # ── HTTP client (allowlisted endpoints only) ─────────────────────────────────
@@ -179,7 +198,9 @@ def write_report(out_dir: Path, rows: list, health: dict, args) -> None:
           "the numbers only rank obvious failures.", "",
           "- **time / RTF**: wall seconds and seconds of compute per second of video. "
           "EchoMimicV3 reloads its weights for every 3.2 s window with the stock script, "
-          "so its time is an upper bound for a warm worker.",
+          "so its time is an upper bound for a warm worker. SoulX-FlashHead loads and compiles "
+          "its model in every run, and Ditto runs on its slower PyTorch backend, so their times "
+          "are upper bounds too — short clips mostly measure start-up.",
           "- **upper-face motion**: ~0 means a frozen head.",
           "- **lip↔audio r**: correlation of mouth movement with the voice (not SyncNet).",
           "- **sharpness**: higher is sharper (face crop, 256 px).",
@@ -220,6 +241,9 @@ def write_report(out_dir: Path, rows: list, health: dict, args) -> None:
             notes.append(f"- `{r['candidate']}` · {r['portrait']} · {r['clip']}: {prov['degraded']}")
     if notes:
         md += ["## Engines that did not run as requested", ""] + notes + [""]
+    used = list(dict.fromkeys(r["candidate"] for r in rows))
+    md += ["## Licences", "", "A candidate can win the bake-off and still be unusable in a product:", ""]
+    md += [f"- `{c}` — {LICENSE_NOTES.get(c, 'see app/compliance.py')}" for c in used] + [""]
     (out_dir / "report.md").write_text("\n".join(md), encoding="utf-8")
 
 
@@ -289,7 +313,8 @@ def main() -> int:
         print("[colab] WARNING: no CUDA device — GPU candidates will fail.")
     if args.setup:
         engines = sorted({SETUP_FOR[c] for c in candidates if c in SETUP_FOR})
-        print(f"[colab] setup {engines} (first run downloads ~25 GB for echomimic3)")
+        print(f"[colab] setup {engines} (first run downloads: echomimic3 ~25 GB, "
+              "flashhead ~8 GB, flashhead_pro +6.5 GB, ditto ~2.3 GB)")
         job = api.wait(api.post("/setup", {"engines": engines})["job_id"], 5700, "setup")
         print(job.get("log_tail", "")[-2500:])
         if job["status"] != "done":
