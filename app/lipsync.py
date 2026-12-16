@@ -11,8 +11,9 @@ Approach (adapted from Rudrabha/Wav2Lip inference):
   2. Detect the face box once with OpenCV's bundled Haar cascade (no s3fd weights).
   3. Build mel chunks (one per output frame) using Wav2Lip's own audio module so
      the spectrogram matches training.
-  4. Run the Wav2Lip model in-process (GPU if available) and paste predicted
-     mouths back into the portrait, frame by frame.
+  4. Run the Wav2Lip model in-process (GPU if available) on a tight face crop
+     and blend only the predicted mouth region back into the portrait through a
+     feathered mask, frame by frame.
   5. Encode frames + original audio to MP4 via ffmpeg.
 
 Any failure raises, and the caller (app.render.render) falls back to the safe
@@ -42,6 +43,19 @@ MODEL_HF_FILE = os.getenv("LIPSYNC_HF_FILE", "wav2lip/wav2lip_gan.pth")
 IMG_SIZE = 96            # Wav2Lip face crop size
 MEL_STEP_SIZE = 16
 FPS = 25
+
+# Geometry, all as fractions of the Haar face rect (x, y, w, h).
+# Model crop = the rect plus (top, bottom, left, right) padding. Extended at the
+# bottom so the chin is inside the crop, trimmed at the sides (the Haar rect is
+# wider than the detector crops Wav2Lip was trained on).
+CROP_PAD = (0.0, 0.12, -0.08, -0.08)
+# Mouth blend region (left, top, right, bottom): the feathered area and the hard
+# core that is always 100% generated. The core sits 2.5 feather-sigmas inside the
+# region, where the feather has already reached ~1, so it adds no visible edge.
+MOUTH_REGION = (0.20, 0.60, 0.80, 1.04)
+MOUTH_CORE = (0.30, 0.70, 0.70, 0.94)
+MOUTH_FEATHER = 0.04      # Gaussian sigma of the feather
+CROP_EDGE_FEATHER = 0.08  # the mask ramps to 0 over this distance from the crop border
 
 # Remove "mouth-within-a-mouth" remnants before restoration. Default OFF: the
 # hard mouth-core mask already prevents the double-lip artifact, and the cleanup
@@ -93,26 +107,127 @@ def ensure_setup() -> bool:
         return False
 
 
-def _detect_face_box(img, pad: float = 0.25):
-    """Return (x1, y1, x2, y2) face box via OpenCV Haar; whole image if none."""
+def _detect_face_rect(img):
+    """Largest Haar face as (x, y, w, h), or None when no face is found."""
     import cv2
 
-    h, w = img.shape[:2]
     cascade = cv2.CascadeClassifier(
         cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
     )
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     faces = cascade.detectMultiScale(gray, 1.1, 5, minSize=(60, 60))
     if len(faces) == 0:
-        return 0, 0, w, h
+        return None
     x, y, fw, fh = max(faces, key=lambda b: b[2] * b[3])
-    px, py = int(fw * pad), int(fh * pad)
     # Cast to plain python ints — numpy ints break cv2 geometry calls
     # (cv2.ellipse / getRotationMatrix2D raise "Can't parse 'center'").
+    return int(x), int(y), int(fw), int(fh)
+
+
+def _detect_face_box(img, pad: float = 0.25):
+    """Return (x1, y1, x2, y2) padded face box via OpenCV Haar; whole image if none.
+
+    This is the loose box (25% padding) used by reports/overlays. The lip-sync
+    model does NOT get this box — see _model_crop_box.
+    """
+    h, w = img.shape[:2]
+    rect = _detect_face_rect(img)
+    if rect is None:
+        return 0, 0, w, h
+    x, y, fw, fh = rect
+    px, py = int(fw * pad), int(fh * pad)
+    return max(0, x - px), max(0, y - py), min(w, x + fw + px), min(h, y + fh + py)
+
+
+def _model_crop_box(rect, shape, pad=None):
+    """Tight crop fed to Wav2Lip: the Haar face rect plus CROP_PAD, clipped.
+
+    Wav2Lip was trained on tight detector crops, so the face has to fill the
+    96px input. A loose box makes the model draw a mouth that is too large for
+    the face and spends most of the 96px on hair and background.
+    """
+    h, w = shape[:2]
+    x, y, fw, fh = rect
+    top, bottom, left, right = CROP_PAD if pad is None else pad
     return (
-        int(max(0, x - px)), int(max(0, y - py)),
-        int(min(w, x + fw + px)), int(min(h, y + fh + py)),
+        max(0, x - int(round(fw * left))), max(0, y - int(round(fh * top))),
+        min(w, x + fw + int(round(fw * right))), min(h, y + fh + int(round(fh * bottom))),
     )
+
+
+def _mouth_blend_mask(shape, rect, crop):
+    """Full-image float mask (H, W, 1) for blending the generated mouth in.
+
+    1.0 over the mouth (a hard core, so the source's closed mouth can never show
+    through — the "mouth-within-a-mouth" artifact), feathered into the
+    surrounding skin, 0.0 everywhere else. A ramp forces it to exactly 0 at the
+    crop border, so no rectangular seam can appear whatever the crop is.
+    Everything outside the mask (eyes, glasses, hair, background) stays the
+    original pixels.
+    """
+    import cv2
+    import numpy as np
+
+    h, w = shape[:2]
+    fx, fy, fw, fh = rect
+    x1, y1, x2, y2 = crop
+
+    def _box(left, top, right, bottom):
+        m = np.zeros((h, w), np.float32)
+        xa, xb = max(x1, fx + int(fw * left)), min(x2, fx + int(fw * right))
+        ya, yb = max(y1, fy + int(fh * top)), min(y2, fy + int(fh * bottom))
+        if xb > xa and yb > ya:
+            m[ya:yb, xa:xb] = 1.0
+        return m
+
+    soft = cv2.GaussianBlur(
+        _box(*MOUTH_REGION), (0, 0),
+        sigmaX=max(2.0, fw * MOUTH_FEATHER), sigmaY=max(2.0, fh * MOUTH_FEATHER),
+    )
+    mask = np.clip(np.maximum(soft, _box(*MOUTH_CORE)), 0.0, 1.0)  # blur can overshoot 1 by float error
+
+    edge = max(4.0, fw * CROP_EDGE_FEATHER)
+    ys = np.arange(h, dtype=np.float32)[:, None]
+    xs = np.arange(w, dtype=np.float32)[None, :]
+    dist = np.minimum(np.minimum(xs - x1, (x2 - 1) - xs), np.minimum(ys - y1, (y2 - 1) - ys))
+    t = np.clip(dist / edge, 0.0, 1.0)
+    mask = mask * (t * t * (3.0 - 2.0 * t))
+    # Drop the far Gaussian tail (under one grey level of effect) so pixels away
+    # from the mouth are bit-identical to the source.
+    mask[mask < 1.0 / 255.0] = 0.0
+    return mask[..., None]
+
+
+def _speech_gate(silent, min_pause: int = 4, ramp: int = 2):
+    """Per-frame weight of the generated mouth: 1.0 while speaking, 0.0 in pauses.
+
+    A "pause" shorter than min_pause frames inside speech is a quiet consonant,
+    not a pause: dropping to the source mouth for it makes the mouth flicker, so
+    it counts as speech. Around real pauses the weight ramps over `ramp` frames,
+    so the mouth cross-fades to the resting face instead of popping.
+    """
+    n = len(silent)
+    speak = [not s for s in silent]
+    i = 0
+    while i < n:
+        if speak[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not speak[j]:
+            j += 1
+        if 0 < i and j < n and j - i < min_pause:
+            speak[i:j] = [True] * (j - i)
+        i = j
+
+    gate = [1.0 if sp else 0.0 for sp in speak]
+    spoken = [k for k, sp in enumerate(speak) if sp]
+    if ramp > 0 and spoken:
+        for k in range(n):
+            if not speak[k]:
+                dist = min(abs(k - q) for q in spoken)
+                gate[k] = max(0.0, 1.0 - dist / float(ramp + 1))
+    return gate
 
 
 def _get_gfpgan(device: str):
@@ -167,16 +282,27 @@ def wav2lip_render(
     use_gfpgan: "bool | None" = None,
     head_motion: bool = False,
     full_face: "bool | None" = None,
+    video_args: "list | None" = None,
+    strict: bool = False,
+    report: "dict | None" = None,
 ) -> str:
     """Render a lip-synced talking-face MP4. Raises on failure (caller falls back).
 
-    Two compositing modes:
-      • full_face=True  — the FAITHFUL dev-v0.1.25 path: paste the WHOLE predicted
-        Wav2Lip face crop back into the frame each frame, then GFPGAN per-frame.
-        This is the "original" behaviour (most natural mouth) and is the default
-        unless explicitly disabled.
-      • full_face=False — mouth-band blend onto a GFPGAN'd static base (anti-flicker).
-        Steadier background, but a more constrained mouth; kept for the fast tier.
+    video_args: ffmpeg output args for the final encode (the tier's resolution/
+    fps/crf from app.modes.video_encode_args). None keeps the legacy encode.
+    strict: raise instead of delivering without a requested stage (GFPGAN
+    restoration). Non-strict keeps going and records it in report["degraded"].
+    report: optional dict filled with what actually ran.
+
+    The model sees a tight face crop (_model_crop_box) and only its mouth region
+    is blended back into the portrait through a feathered mask
+    (_mouth_blend_mask); eyes, hair and background stay the source pixels.
+
+    Two compositing modes (they differ only in how GFPGAN is applied):
+      • full_face=True  — GFPGAN restores the whole frame, every frame (default
+        unless explicitly disabled). Sharpest face, but restored skin can shimmer.
+      • full_face=False — GFPGAN the portrait once into a static base and
+        composite only the per-frame mouth region onto it (anti-flicker).
     """
     import cv2
     import numpy as np
@@ -188,16 +314,23 @@ def wav2lip_render(
     device = "cuda" if torch.cuda.is_available() else "cpu"
     log.info("Wav2Lip running on %s", device)
 
-    # Default to the faithful full-face paste-back (dev-v0.1.25 behaviour). The
-    # mouth-band/static-base path is opt-in (LIPSYNC_FULL_FACE=0) for the fast tier.
+    # Default to per-frame restoration of the whole frame. The static-base path
+    # is opt-in (LIPSYNC_FULL_FACE=0).
     if full_face is None:
         full_face = os.getenv("LIPSYNC_FULL_FACE", "1") == "1"
 
     full = cv2.imread(face_image)
     if full is None:
         raise RuntimeError(f"Could not read image: {face_image}")
-    x1, y1, x2, y2 = _detect_face_box(full)
-    log.info("Face box: (%d,%d,%d,%d) of image %dx%d", x1, y1, x2, y2, full.shape[1], full.shape[0])
+    rect = _detect_face_rect(full)
+    face_found = rect is not None
+    if not face_found:
+        rect = (0, 0, full.shape[1], full.shape[0])
+    fx, fy, fw, fh = rect
+    # Tight model crop (see _model_crop_box): the face fills the 96px input.
+    x1, y1, x2, y2 = _model_crop_box(rect, full.shape)
+    log.info("Face rect: (%d,%d) %dx%d, model crop: (%d,%d,%d,%d) of image %dx%d",
+             fx, fy, fw, fh, x1, y1, x2, y2, full.shape[1], full.shape[0])
     face = full[y1:y2, x1:x2]
     face_resized = cv2.resize(face, (IMG_SIZE, IMG_SIZE))
 
@@ -259,40 +392,48 @@ def wav2lip_render(
     peak = max(rms) if rms else 0.0
     sil_thr = peak * 0.12
     silent = [r < sil_thr for r in rms] if peak > 0 else [False] * len(mel_chunks)
+    gate = _speech_gate(silent)
 
     model = _load_model(ckpt, device)
     want_gfpgan = use_gfpgan if use_gfpgan is not None else (os.getenv("LIPSYNC_GFPGAN", "1") == "1")
     restorer = _get_gfpgan(device) if want_gfpgan else None
+
+    rep = report if report is not None else {}
+    rep.update({"strict": strict, "motion": "head_warp" if head_motion else None,
+                "lip_sync": "wav2lip", "face_restore": None})
+    rep.setdefault("degraded", [])
+
+    def _degrade(msg: str) -> None:
+        if strict:
+            raise RuntimeError(f"[strict] {msg}")
+        log.warning("DEGRADED: %s", msg)
+        rep["degraded"].append(msg)
+
+    if not face_found:
+        _degrade("no face detected in the portrait — the whole image was treated as the "
+                 "face, so the mouth is unlikely to be lip-synced")
+    if want_gfpgan and restorer is None:
+        _degrade("GFPGAN restoration requested but unavailable — raw 96px Wav2Lip output")
 
     frames_dir = tmp / "frames"
     frames_dir.mkdir()
     img_masked = face_resized.copy()
     img_masked[IMG_SIZE // 2:] = 0  # mask lower half (Wav2Lip convention)
 
-    # Blend the Wav2Lip mouth back, but GUARANTEE the mouth interior is 100% owned
-    # by the lip-sync output. A hard "core" over the mouth (set to 1) prevents the
-    # original closed/smiling mouth from bleeding through the feather — which is
-    # what causes the "mouth-within-a-mouth" double-lip artifact. Feathering is
-    # kept only in the surrounding skin (philtrum/cheeks/chin).
+    # Only the mouth region of the model output is used, in BOTH compositing
+    # modes: the 96px crop is upscaled several times, so pasting all of it would
+    # blur eyes/glasses/hair and leave a rectangular seam. The mask is 1 over the
+    # mouth (hard core → no "mouth-within-a-mouth"), feathered into the skin and
+    # exactly 0 at the crop border.
     bw, bh = x2 - x1, y2 - y1
+    comp_mask = _mouth_blend_mask(full.shape, rect, (x1, y1, x2, y2))
+    blend_mask = comp_mask[y1:y2, x1:x2]
+    orig_region = full[y1:y2, x1:x2].astype(np.float32)
 
-    def _mouth_mask(height, width, oy=0, ox=0):
-        m = np.zeros((height, width), np.float32)
-        m[oy + int(bh * 0.45):oy + bh, ox + int(bw * 0.08):ox + int(bw * 0.92)] = 1.0
-        m = cv2.GaussianBlur(m, (0, 0), sigmaX=max(2.0, bw * 0.05), sigmaY=max(2.0, bh * 0.045))
-        core = np.zeros((height, width), np.float32)
-        core[oy + int(bh * 0.55):oy + int(bh * 0.97), ox + int(bw * 0.18):ox + int(bw * 0.82)] = 1.0
-        return np.maximum(m, core)[..., None]
-
-    # The mouth-band masks + GFPGAN'd static base are only needed for the
-    # anti-flicker (non-full-face) path. The faithful full-face path pastes the
-    # whole crop + GFPGANs every frame, so skip this setup (and its wasted
-    # one-off GFPGAN pass) when full_face is on and there's no head motion.
-    blend_mask = orig_region = base_still = comp_mask = head_mask = None
+    # The GFPGAN'd static base is only needed for the anti-flicker
+    # (non-full-face) path, so skip its one-off GFPGAN pass otherwise.
+    base_still = head_mask = None
     if not full_face:
-        blend_mask = _mouth_mask(bh, bw)
-        orig_region = full[y1:y2, x1:x2].astype(np.float32)
-
         # Anti-flicker: GFPGAN the portrait ONCE → a static sharp base. We then
         # update ONLY the mouth band from each per-frame result, so forehead/
         # eyes/cheeks stay pixel-stable (no "boiling"/shimmer) and only the mouth moves.
@@ -304,18 +445,16 @@ def wav2lip_render(
                 )
             except Exception as exc:
                 log.warning("GFPGAN base enhance failed (%s).", exc)
-        # Full-image mask, hard core over the mouth (feather only in skin) — same
-        # guarantee at composite time so the static base's closed mouth can't show.
-        comp_mask = _mouth_mask(full.shape[0], full.shape[1], oy=y1, ox=x1)
 
     # Whole-head motion mask (feathered ellipse over the head). When head_motion
     # is on, the head moves subtly while the BACKGROUND stays static (the head is
     # warped and composited back over the static base only inside this mask).
+    # Sized from the face rect (not the model crop), so it covers the whole head.
+    head_cx, head_cy = fx + fw // 2, fy + fh // 2
     if head_motion:
         hm = np.zeros(full.shape[:2], np.float32)
-        cx, cy = int((x1 + x2) // 2), int((y1 + y2) // 2)
-        cv2.ellipse(hm, (cx, cy), (int(bw * 0.90), int(bh * 1.10)), 0, 0, 360, 1.0, -1)
-        head_mask = cv2.GaussianBlur(hm, (0, 0), sigmaX=bw * 0.07, sigmaY=bh * 0.07)[..., None]
+        cv2.ellipse(hm, (head_cx, head_cy), (int(fw * 1.35), int(fh * 1.65)), 0, 0, 360, 1.0, -1)
+        head_mask = cv2.GaussianBlur(hm, (0, 0), sigmaX=fw * 0.105, sigmaY=fh * 0.105)[..., None]
 
     batch = 64
     written = 0
@@ -334,15 +473,20 @@ def wav2lip_render(
         for p in pred:
             gen = cv2.resize(p.astype(np.uint8), (bw, bh)).astype(np.float32)
             frame = full.copy()
-            open_mouth = not (written < len(silent) and silent[written])
+            weight = gate[written] if written < len(gate) else 1.0
+            open_mouth = weight > 0.0
+
+            # Blend ONLY the mouth region of the model output into the portrait.
+            # During silence keep the original resting face (no blend) so the
+            # mouth doesn't drift when there's nothing to say; `weight` ramps
+            # between the two so the mouth doesn't pop at a pause.
+            if open_mouth:
+                m = blend_mask if weight >= 1.0 else blend_mask * weight
+                blended = orig_region * (1.0 - m) + gen * m
+                frame[y1:y2, x1:x2] = np.clip(blended + 0.5, 0, 255).astype(np.uint8)
 
             if full_face:
-                # ── Faithful dev-v0.1.25 path ──────────────────────────────────
-                # Paste the WHOLE predicted face crop back, then GFPGAN per-frame.
-                # During silence keep the original resting face (no paste) so the
-                # mouth doesn't drift when there's nothing to say.
-                if open_mouth:
-                    frame[y1:y2, x1:x2] = gen.astype(np.uint8)
+                # ── Per-frame path: GFPGAN the whole frame, every frame ────────
                 if restorer is not None:
                     try:
                         _, _, frame = restorer.enhance(
@@ -357,17 +501,14 @@ def wav2lip_render(
                 written += 1
                 continue
 
-            # ── Mouth-band blend on a static base (anti-flicker fast path) ─────
-            if open_mouth:
-                blended = orig_region * (1.0 - blend_mask) + gen * blend_mask
-                frame[y1:y2, x1:x2] = blended.astype(np.uint8)
-                # Remove any double-lip remnant BEFORE restoration (so GFPGAN
-                # doesn't sharpen a bad mouth texture).
-                if _MOUTH_CLEANUP:
-                    try:
-                        frame = _cleanup_frame(frame, face_box=(x1, y1, x2, y2))
-                    except Exception:
-                        pass
+            # ── Static-base path (anti-flicker) ───────────────────────────────
+            # Remove any double-lip remnant BEFORE restoration (so GFPGAN
+            # doesn't sharpen a bad mouth texture).
+            if open_mouth and _MOUTH_CLEANUP:
+                try:
+                    frame = _cleanup_frame(frame, face_box=(fx, fy, fx + fw, fy + fh))
+                except Exception:
+                    pass
             if restorer is not None:
                 try:
                     _, _, frame = restorer.enhance(
@@ -377,7 +518,7 @@ def wav2lip_render(
                     if written == 0:
                         log.warning("GFPGAN enhance failed (%s); using unrestored frames.", exc)
                     restorer = None
-            # Composite ONLY the mouth band onto the static base → kills flicker.
+            # Composite ONLY the mouth region onto the static base → kills flicker.
             if frame.shape[:2] != base_still.shape[:2]:
                 frame = cv2.resize(frame, (base_still.shape[1], base_still.shape[0]))
             out_frame = (base_still.astype(np.float32) * (1.0 - comp_mask)
@@ -391,8 +532,7 @@ def wav2lip_render(
                 dy = 2.0 * math.sin(2 * math.pi * 0.18 * t + 1.0)
                 ang = 0.8 * math.sin(2 * math.pi * 0.20 * t)
                 sc = 1.0 + 0.006 * math.sin(2 * math.pi * 0.15 * t)
-                cx, cy = float((x1 + x2) // 2), float((y1 + y2) // 2)
-                M = cv2.getRotationMatrix2D((cx, cy), ang, sc)
+                M = cv2.getRotationMatrix2D((float(head_cx), float(head_cy)), ang, sc)
                 M[0, 2] += dx
                 M[1, 2] += dy
                 warped = cv2.warpAffine(
@@ -407,6 +547,11 @@ def wav2lip_render(
 
     if written == 0:
         raise RuntimeError("Wav2Lip produced no frames.")
+    if want_gfpgan:
+        if restorer is not None:
+            rep["face_restore"] = "gfpgan"
+        elif not any("GFPGAN" in d for d in rep["degraded"]):
+            _degrade("GFPGAN failed mid-render — some frames are unrestored")
 
     # Optional naturalness add-ons (eye blink/gaze, head motion, emotion) applied
     # as frame post-processing so users can toggle and compare them.
@@ -426,17 +571,23 @@ def wav2lip_render(
                 final_dir = ctx.frames_dir
             if ctx.applied_enhancements:
                 log.info("Applied add-ons: %s", ", ".join(ctx.applied_enhancements))
+            rep["enhancements_applied"] = list(ctx.applied_enhancements)
+            failed = {n: v for n, v in ctx.enhancement_logs.items() if str(v).startswith("error")}
+            if failed:
+                rep["enhancements_failed"] = failed
         except Exception as exc:
             log.warning("Add-on enhancements failed (%s); using base frames.", exc)
+            rep.setdefault("notes", []).append(f"add-on enhancements failed: {exc}")
 
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    v_args = list(video_args) if video_args else ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20"]
     subprocess.run(
         [
             "ffmpeg", "-y", "-loglevel", "error",
             "-framerate", str(FPS), "-i", str(final_dir / "%05d.png"),
             "-i", audio_for_mux,
             "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
+            *v_args,
             "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
             out_path,
         ],

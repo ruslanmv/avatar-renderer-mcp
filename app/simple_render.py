@@ -35,12 +35,16 @@ def _run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
-def simple_render(*, face_image: str, audio: str, out_path: str, size: int = 720) -> str:
+def simple_render(*, face_image: str, audio: str, out_path: str, size: int = 720,
+                  fps: int = 25, crf: int = 23) -> str:
     """Render a portrait + audio into an MP4. Returns the absolute output path.
 
     Tries a gentle zoom (Ken Burns) first; falls back to a clean static frame if
     the fancy filter chain isn't supported by the installed ffmpeg.
+
+    size/fps/crf come from the quality tier (app.modes.RenderConfig).
     """
+    size -= size % 2
     face = Path(face_image)
     aud = Path(audio)
     if not face.exists():
@@ -61,7 +65,7 @@ def simple_render(*, face_image: str, audio: str, out_path: str, size: int = 720
     # 1) Preferred: subtle Ken Burns zoom so the result feels alive.
     kenburns = (
         f"[0:v]{pad},zoompan=z='min(zoom+0.0005,1.10)':"
-        f"d=1:s={size}x{size}:fps=25,format=yuv420p[v]"
+        f"d=1:s={size}x{size}:fps={fps},format=yuv420p[v]"
     )
     fancy = [
         ffmpeg, "-y", "-loglevel", "error",
@@ -69,7 +73,7 @@ def simple_render(*, face_image: str, audio: str, out_path: str, size: int = 720
         "-i", str(aud),
         "-filter_complex", kenburns,
         "-map", "[v]", "-map", "1:a",
-        "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast", "-crf", "23",
+        "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast", "-crf", str(crf),
         "-c:a", "aac", "-b:a", "192k",
         "-pix_fmt", "yuv420p", "-shortest", "-movflags", "+faststart",
         str(out),
@@ -80,8 +84,8 @@ def simple_render(*, face_image: str, audio: str, out_path: str, size: int = 720
         ffmpeg, "-y", "-loglevel", "error",
         "-loop", "1", "-i", str(face),
         "-i", str(aud),
-        "-vf", f"{pad},format=yuv420p",
-        "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast", "-crf", "23",
+        "-vf", f"{pad},format=yuv420p", "-r", str(fps),
+        "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast", "-crf", str(crf),
         "-c:a", "aac", "-b:a", "192k",
         "-pix_fmt", "yuv420p", "-shortest", "-movflags", "+faststart",
         str(out),

@@ -105,6 +105,27 @@ def commercial_required(quality_mode):
     return (quality_mode or "").strip().lower() in COMMERCIAL_REQUIRED
 
 
+def video_encode_args(config: RenderConfig) -> List[str]:
+    """ffmpeg OUTPUT args that apply a tier's resolution / fps / crf.
+
+    Every final encode goes through these so the tier settings are real, not
+    nominal. `resolution` is the SHORT side of the output (aspect preserved,
+    even dimensions). `fps` is the output rate: engines generate at their native
+    rate (25 fps today), so a different tier fps is reached by frame
+    duplication/drop — A/V sync is preserved.
+    """
+    r = int(config.resolution)
+    r -= r % 2
+    scale = f"scale='if(lt(iw,ih),{r},-2)':'if(lt(iw,ih),-2,{r})':flags=lanczos"
+    return [
+        "-vf", scale,
+        "-r", str(int(config.fps)),
+        "-c:v", "libx264", "-preset", "fast",
+        "-crf", str(int(config.crf)),
+        "-pix_fmt", "yuv420p",
+    ]
+
+
 def get_render_config(quality_mode: Optional[str]) -> RenderConfig:
     """Resolve a quality mode to its RenderConfig (defaults to standard)."""
     return RENDER_CONFIGS.get((quality_mode or "standard").strip().lower(), RENDER_CONFIGS["standard"])

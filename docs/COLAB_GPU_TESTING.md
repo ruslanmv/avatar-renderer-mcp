@@ -51,6 +51,7 @@ Local machine                         Google Colab GPU runtime
 | POST | `/gpu/check` | — | `{job_id}` (nvidia-smi + torch) |
 | POST | `/setup` | `{engines:[…], core_weights}` | `{job_id}` |
 | POST | `/render/sample` | `{engine,quality_mode,text\|audio_path,use_sample,…}` | `{job_id, expected_artifact}` |
+| POST | `/bakeoff/run` | `{candidate,portrait\|image_path,clip_id,text\|audio_path,…}` | `{job_id, expected_artifact, expected_result}` |
 | POST | `/upload` (multipart) | `file=@…` | `{name}` (saved to INPUT_DIR) |
 | GET | `/jobs/{id}` | — | status, returncode, **log tail**, artifact url |
 | GET | `/artifact/{name}` | — | the rendered `.mp4` |
@@ -81,6 +82,42 @@ times out.
 6. Claude Code reads `/jobs/{id}` logs, fixes the code, repeats.
 7. Stop the notebook's last cell (or disconnect the runtime) when done.
 
+## Engine bake-off (new-engine candidates vs. what ships today)
+
+`scripts/bakeoff.py` renders a fixed test set — three bundled portraits × three
+clips (one window, a bilabial-heavy sentence, a ~60 s paragraph) — with each
+candidate on the Colab GPU and writes `bakeoff_out/report.md` plus every video.
+It only calls the allowlisted endpoints and needs no ML dependencies locally.
+
+```bash
+# first run: pull the branch, install EchoMimicV3-Flash (~25 GB of weights)
+python scripts/bakeoff.py --branch <branch> --setup
+# resume / re-run (finished pairs are skipped; --force re-renders)
+python scripts/bakeoff.py
+# quick smoke test
+python scripts/bakeoff.py --portraits professional.png --clips short
+```
+
+After a `/git/pull` that changes `colab/colab_gpu_server.py`, **restart the
+notebook's server cell** — uvicorn does not reload, so new endpoints such as
+`/bakeoff/run` only exist after a restart.
+
+| Candidate | What runs |
+|---|---|
+| `echomimic3_flash` | EchoMimicV3-Flash via its own `infer_flash.py` (`colab/bakeoff_run.py`), in a separate venv under `external_deps/echomimic_v3/.venv` |
+| `engine:<name>` | a production engine through `render_one.py` → `orchestrate()` (strict tier by default, so a pipeline engine that cannot run fails instead of being replaced) |
+
+Every candidate is measured the same way: wall time, peak GPU memory
+(`nvidia-smi`, 0.5 s poll) and the model-free metrics in
+`colab/bakeoff_metrics.py` (upper-face motion, lip↔audio correlation, sharpness,
+identity drift, seam jumps). The metrics are proxies — the videos decide.
+
+Known limits of the EchoMimicV3 run: the upstream script renders one window of
+≤81 frames (3.24 s) and reloads all weights per process, so longer clips are
+rendered as consecutive independent windows and the reported time is an upper
+bound for a warm worker. `seam_jump_ratio` shows how visible those window
+boundaries are.
+
 ## Security model
 
 1. **No SSH. No arbitrary-shell endpoint.** Only the allowlisted actions above.
@@ -99,3 +136,4 @@ times out.
 |---|---|
 | **T4** (free, 16 GB) | `simple`, `wav2lip_fast`, `wav2lip_raw`, `wav2lip_band`, `fullface`, `diff2lip`, **`musetalk`** |
 | **A100 / L4** (Pro) | all of the above **+ `latentsync`** |
+| **bake-off: `echomimic3_flash`** | upstream states 12 GB minimum; an independent benchmark measured a 33.7 GB peak at 768 px on an L40S — so a T4 run is untested (try `--size 512`) and L4/A100 is the safe choice |

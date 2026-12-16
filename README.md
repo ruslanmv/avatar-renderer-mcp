@@ -90,9 +90,9 @@ Pick a lip-sync engine per request (or `auto`); strict tiers never silently down
 
 - **In-process (ZeroGPU / CPU)** — run on the preview Space:
   - `simple` — static portrait + audio (no lip-sync; preview only)
-  - `wav2lip_fast` — full-face Wav2Lip + per-frame GFPGAN (the faithful dev-v0.1.25 path); default for `standard`/`high_quality`
-  - `wav2lip_raw` — full-face Wav2Lip without restoration
-  - `wav2lip_band` — mouth-band blend on a GFPGAN'd static base (anti-flicker)
+  - `wav2lip_fast` — Wav2Lip mouth blended into the portrait + per-frame GFPGAN; default for `standard`/`high_quality`
+  - `wav2lip_raw` — Wav2Lip mouth blended into the portrait, without restoration
+  - `wav2lip_band` — mouth region composited on a GFPGAN'd static base (anti-flicker)
   - `fullface` — adds subtle head motion + blink (static background)
 - **Premium pipeline (GPU build / Colab)** — diffusion / latent lip-sync:
   `diff2lip`, `musetalk`, `latentsync`. Run them on a real GPU with the notebook below.

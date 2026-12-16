@@ -10,9 +10,11 @@ production contract.
 - `app/render.py` — `orchestrate(face_image, audio, out_path, quality_mode, engine, commercial)`
   is the production entry point: `select_engine` → run → soft fallback (non-strict) → quality gate.
   `render_method(method, …)` runs a specific method (bake-off / UI selector).
-- `app/lipsync.py` — in-process Wav2Lip. `full_face=True` (default) is the faithful
-  dev-v0.1.25 path (whole-crop paste + per-frame GFPGAN); `full_face=False` is the
-  mouth-band/static-base anti-flicker variant.
+- `app/lipsync.py` — in-process Wav2Lip. The model gets a tight face crop
+  (`_model_crop_box`) and only its mouth region is blended back through a feathered
+  mask (`_mouth_blend_mask`); everything else stays the source pixels. `full_face=True`
+  (default) runs GFPGAN on every frame; `full_face=False` composites the mouth onto a
+  static GFPGAN'd base (anti-flicker).
 - `app/modes.py` — quality tiers. **Strict tiers** (`high_quality`/`premium`/`cinematic`)
   must NEVER silently downgrade — they raise instead.
 
@@ -47,6 +49,12 @@ scripts/claude_colab_client.sh POST /render/sample '{"engine":"musetalk","qualit
 scripts/claude_colab_client.sh wait <job_id>
 scripts/claude_colab_client.sh DOWNLOAD /artifact/<name> /tmp/out.mp4
 ```
+
+Engine bake-off (same allowlisted endpoints, plus `POST /bakeoff/run`; see
+`docs/COLAB_GPU_TESTING.md`): `python scripts/bakeoff.py --branch <branch> --setup`
+renders the fixed test set with EchoMimicV3-Flash and the current engines and
+writes `bakeoff_out/report.md`. Restart the notebook's server cell after pulling
+a change to `colab/colab_gpu_server.py`.
 
 Typical loop: edit → commit/push branch → `/git/pull` → `/setup` (once) →
 `/render/sample` → `wait` → `/artifact` → inspect → fix. If an engine errors,
