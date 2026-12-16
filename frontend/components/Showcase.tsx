@@ -17,8 +17,9 @@ export default function Showcase({ onUseAvatar }: { onUseAvatar: (id: string) =>
   const [started, setStarted] = useState<Record<string, boolean>>({});
 
   const play = (id: string) => {
-    Object.entries(videos.current).forEach(([key, v]) => {
-      if (v && key !== id) v.pause();
+    // One voice at a time: this stops the other examples and the clip at the top of the page.
+    document.querySelectorAll('video').forEach((v) => {
+      if (v !== videos.current[id]) v.pause();
     });
     setStarted((s) => ({ ...s, [id]: true }));
     videos.current[id]?.play().catch(() => undefined);
@@ -34,7 +35,7 @@ export default function Showcase({ onUseAvatar }: { onUseAvatar: (id: string) =>
           are generated.
         </p>
 
-        <div className="mt-12 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-12 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
           {SHOWCASE.map((clip) => {
             const canUse = AVATARS.some((a) => a.id === clip.avatar);
             return (
