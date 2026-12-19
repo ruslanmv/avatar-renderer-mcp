@@ -23,7 +23,11 @@ Gradio app in `zerogpu/` (card `sdk: gradio`). `.github/workflows/sync-hf-space.
 it on every push to master via `scripts/deploy_hf_space.py`, which refuses a card that does
 not fit the Space's hardware. The Vercel site (`frontend/`) renders through that Space with
 the visitor's own Hugging Face sign-in (browser OAuth + PKCE), so GPU time comes from their
-free quota — see `frontend/README.md`.
+free quota — see `frontend/README.md`. Keep `/predict`'s 9 inputs and their order: the site
+calls it. The Space plays the site's sample clips (`frontend/public/showcase`, `showcase.json`),
+copied in at deploy time. `@gradio/client` sends credentials and HF's `*.hf.space` proxy answers
+preflights without `Allow-Credentials`, so `frontend/lib/gradioClient.ts` sends Space requests
+without cookies (the token goes in `Authorization`); a local Gradio does not show this problem.
 
 In-process engines (run on ZeroGPU/CPU): `simple`, `wav2lip_fast`, `wav2lip_raw`,
 `wav2lip_band`, `fullface`. Pipeline engines (need repos + weights + GPU):
