@@ -43,17 +43,64 @@ except Exception:
 _OUT_DIR = Path(tempfile.gettempdir()) / "zerogpu-jobs"
 _OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-GPU_DURATION = int(os.getenv("ZEROGPU_DURATION", "120"))
+# GPU time asked of ZeroGPU per render. ZeroGPU weighs the requested duration
+# against the visitor's remaining daily quota and gives shorter requests better
+# queue priority, so ask for what this clip needs rather than a flat maximum:
+# a short script then fits in the free and guest allowances several times a day.
+GPU_DURATION = int(os.getenv("ZEROGPU_DURATION", "120"))          # upper bound
+GPU_MIN_SECONDS = int(os.getenv("ZEROGPU_MIN_SECONDS", "40"))
+GPU_BASE_SECONDS = float(os.getenv("ZEROGPU_BASE_SECONDS", "30"))  # model load + encode
+GPU_SECONDS_PER_AUDIO_SECOND = float(os.getenv("ZEROGPU_SECONDS_PER_AUDIO_SECOND", "2"))
+
+# Longest clip a free render accepts; beyond it the GPU slot would run out mid-render.
+MAX_AUDIO_SECONDS = float(os.getenv("MAX_AUDIO_SECONDS", "45"))
+MAX_TEXT_CHARS = int(os.getenv("MAX_TEXT_CHARS", "1000"))
+
+
+def gpu_seconds(audio_seconds: "float | None") -> int:
+    """GPU seconds to request for a clip of `audio_seconds` (None = unknown → upper bound)."""
+    if not audio_seconds or audio_seconds <= 0:
+        return GPU_DURATION
+    need = GPU_BASE_SECONDS + GPU_SECONDS_PER_AUDIO_SECOND * audio_seconds
+    return int(max(GPU_MIN_SECONDS, min(GPU_DURATION, need)))
+
+
+def _requested_gpu_seconds(image_path, audio_path, addons, engine, quality_mode, audio_seconds=None):
+    return gpu_seconds(audio_seconds)
+
 
 _ON_ZEROGPU = os.environ.get("SPACES_ZERO_GPU", "").lower() in ("true", "1")
 if _ON_ZEROGPU:
     import spaces
 
     def gpu(fn):
-        return spaces.GPU(duration=GPU_DURATION)(fn)
+        return spaces.GPU(duration=_requested_gpu_seconds)(fn)
 else:
     def gpu(fn):
         return fn
+
+
+def measure_audio_seconds(path: str) -> "float | None":
+    """Length of an audio file in seconds, or None when it cannot be read."""
+    import shutil
+    import subprocess
+
+    if shutil.which("ffprobe"):
+        try:
+            out = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                capture_output=True, text=True, timeout=20,
+            ).stdout.strip()
+            if out:
+                return float(out)
+        except Exception:
+            pass
+    try:
+        import soundfile
+
+        return float(soundfile.info(path).duration)
+    except Exception:
+        return None
 
 
 # Naturalness add-ons — (label shown in UI, enhancement id sent to backend).
@@ -119,9 +166,36 @@ METHOD_CHOICES = [
 ]
 
 
+def available_methods():
+    """METHOD_CHOICES this deployment can run ("auto" always). The premium pipeline
+    engines need the full GPU build; listing them here would only lead to errors."""
+    try:
+        from app.engines import registry
+    except Exception:
+        return [c for c in METHOD_CHOICES if c[1] in ("auto", "simple")]
+    out = []
+    for label, eid in METHOD_CHOICES:
+        if eid == "auto":
+            out.append((label, eid))
+            continue
+        try:
+            if registry.has(eid) and registry.get(eid).is_available():
+                out.append((label, eid))
+        except Exception:
+            pass
+    return out
+
+
+def _default_method(choices) -> str:
+    ids = [eid for _, eid in choices]
+    return "wav2lip_fast" if "wav2lip_fast" in ids else "auto"
+
+
 @gpu
-def _gpu_render(image_path: str, audio_path: str, addons, engine, quality_mode) -> str:
-    """GPU-allocated render via the multi-engine orchestrator."""
+def _gpu_render(image_path: str, audio_path: str, addons, engine, quality_mode, audio_seconds=None) -> str:
+    """GPU-allocated render via the multi-engine orchestrator.
+
+    `audio_seconds` is only read by the ZeroGPU duration callable."""
     from app.render import orchestrate
 
     engine = (engine or "auto")
@@ -137,7 +211,8 @@ def _gpu_render(image_path: str, audio_path: str, addons, engine, quality_mode) 
     )
 
 
-def generate(image_path, audio_path, text, voice, speed, pitch, quality_mode, addons, method="auto"):
+def generate(image_path, audio_path, text, voice, speed, pitch, quality_mode, addons, method="auto",
+             progress=gr.Progress()):
     """UI/API handler: optional TTS from text, then GPU lip-sync render.
 
     Audio source: if `text` is provided it is synthesized (edge-tts) and used;
@@ -147,6 +222,12 @@ def generate(image_path, audio_path, text, voice, speed, pitch, quality_mode, ad
         raise gr.Error("Please provide a portrait image.")
 
     if text and text.strip():
+        if len(text.strip()) > MAX_TEXT_CHARS:
+            raise gr.Error(
+                f"The script is {len(text.strip())} characters long; the limit is {MAX_TEXT_CHARS}. "
+                "Please shorten it or split it into several videos."
+            )
+        progress(0.05, desc="Creating the voice")
         try:
             audio_path = synthesize_tts(text.strip(), voice, speed or 0, pitch or 0)
         except Exception as exc:
@@ -155,21 +236,33 @@ def generate(image_path, audio_path, text, voice, speed, pitch, quality_mode, ad
     if not audio_path:
         raise gr.Error("Type some text to speak, or upload an audio file.")
 
+    seconds = measure_audio_seconds(audio_path)
+    if seconds and seconds > MAX_AUDIO_SECONDS:
+        raise gr.Error(
+            f"The speech is {seconds:.0f} seconds long; free renders take up to {MAX_AUDIO_SECONDS:.0f} seconds. "
+            "Please use a shorter script or audio clip."
+        )
+
     # Map any labels to ids (defensive — tuple choices already send ids).
     label_to_id = {label: eid for label, eid in ADDON_CHOICES}
     addons = [label_to_id.get(a, a) for a in (addons or [])]
 
+    progress(0.2, desc="Waiting for a GPU")
     try:
-        return _gpu_render(image_path, audio_path, addons, method or "auto", quality_mode or "standard")
+        return _gpu_render(image_path, audio_path, addons, method or "auto", quality_mode or "standard", seconds)
+    except gr.Error:
+        raise  # ZeroGPU's own messages (quota left, no GPU free) are already meant for people
     except Exception as exc:
         raise gr.Error(f"Rendering failed: {exc}") from exc
 
 
 _DESCRIPTION = """
-# 🎭 Avatar Renderer — ZeroGPU
-Turn a **portrait photo** into a talking-avatar video. **Type text** (synthesized
-to speech) or **upload audio**. Toggle the naturalness add-ons to compare results.
-Runs on Hugging Face **ZeroGPU**; also callable as an API from the web app.
+# 🎭 Avatar Renderer
+Turn a **portrait photo** into a talking-avatar video: **type a script** (spoken by a
+neural voice) or **upload audio**. Free on Hugging Face **ZeroGPU** — when you are
+signed in to Hugging Face, renders use your own free daily GPU time; otherwise a small
+guest allowance. Short scripts (up to about 45 seconds of speech) work best.
+Prefer a guided studio? [Create a video on the web](https://avatar-renderer-mcp.vercel.app/#studio).
 """
 
 _HERE = Path(__file__).resolve().parent
@@ -189,8 +282,9 @@ def build_ui() -> gr.Blocks:
                 with gr.Tab("Type text (TTS)"):
                     text = gr.Textbox(
                         label="Text to speak",
-                        placeholder="Hello! I'm your AI avatar.",
+                            placeholder="Hello! I'm your AI avatar.",
                         lines=3,
+                        max_length=MAX_TEXT_CHARS,
                     )
                     voice = gr.Dropdown(choices=VOICE_CHOICES, value=_DEFAULT_VOICE, label="Voice")
                     with gr.Row():
@@ -205,10 +299,11 @@ def build_ui() -> gr.Blocks:
                     label="Quality tier",
                     info="Strict tiers (high_quality/premium/cinematic) never deliver a degraded fallback.",
                 )
+                methods = available_methods()
                 method = gr.Dropdown(
-                    choices=METHOD_CHOICES, value="wav2lip_fast", label="Lip-sync engine",
-                    info="Premium engines (MuseTalk/LatentSync/Diff2Lip) need the full GPU build; "
-                         "in-process engines run on this ZeroGPU Space.",
+                    choices=methods, value=_default_method(methods), label="Lip-sync engine",
+                    info="Engines that run on this Space. MuseTalk, LatentSync and Diff2Lip need the full GPU build.",
+                    allow_custom_value=True,  # API callers may name any engine; unavailable ones error honestly
                 )
                 addons = gr.CheckboxGroup(
                     choices=ADDON_CHOICES,

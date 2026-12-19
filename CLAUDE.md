@@ -18,6 +18,13 @@ production contract.
 - `app/modes.py` — quality tiers. **Strict tiers** (`high_quality`/`premium`/`cinematic`)
   must NEVER silently downgrade — they raise instead.
 
+Deployment: the Space `ruslanmv/avatar-renderer` runs on **ZeroGPU**, so it must be the
+Gradio app in `zerogpu/` (card `sdk: gradio`). `.github/workflows/sync-hf-space.yml` deploys
+it on every push to master via `scripts/deploy_hf_space.py`, which refuses a card that does
+not fit the Space's hardware. The Vercel site (`frontend/`) renders through that Space with
+the visitor's own Hugging Face sign-in (browser OAuth + PKCE), so GPU time comes from their
+free quota — see `frontend/README.md`.
+
 In-process engines (run on ZeroGPU/CPU): `simple`, `wav2lip_fast`, `wav2lip_raw`,
 `wav2lip_band`, `fullface`. Pipeline engines (need repos + weights + GPU):
 `diff2lip`, `musetalk`, `latentsync`, `wav2lip`.

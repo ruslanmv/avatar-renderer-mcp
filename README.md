@@ -12,7 +12,7 @@
 
 **One image. One audio clip. One realistic talking video.**
 
-[Get Started](#get-started) · [How It Works](#how-it-works) · [Use Cases](#use-cases) · [Enterprise](#enterprise-ready) · [Docs](docs/)
+**[Create a video — free](https://avatar-renderer-mcp.vercel.app/#studio)** · [Get Started](#get-started) · [How It Works](#how-it-works) · [Use Cases](#use-cases) · [Enterprise](#enterprise-ready) · [Docs](docs/)
 
 </div>
 
@@ -270,7 +270,7 @@ A **Next.js** page is included: the examples above, a three-step form to make yo
 cd frontend && npm install && npm run dev
 ```
 
-Deploy `frontend/` to **Vercel**; rendering stays on the Hugging Face Space or your own GPU backend. Details in [frontend/README.md](frontend/README.md).
+Deploy `frontend/` to **Vercel**; rendering stays on the Hugging Face Space or your own GPU backend. Visitors sign in with their Hugging Face account, so each render uses their own free ZeroGPU time (guests can try it too). Details in [frontend/README.md](frontend/README.md).
 
 ---
 

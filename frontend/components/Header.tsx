@@ -13,7 +13,7 @@ const LINKS = [
 export default function Header() {
   return (
     <header className="sticky top-0 z-50 border-b border-slate-200 bg-white/90 backdrop-blur">
-      <div className="container-page flex h-16 items-center justify-between gap-6">
+      <div className="container-page flex h-16 items-center justify-between gap-3 sm:gap-6">
         <a href="#top" aria-label="Avatar Renderer MCP, top of page">
           <Logo />
         </a>
@@ -26,7 +26,7 @@ export default function Header() {
           ))}
         </nav>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
           <HuggingFaceLogin />
           <a
             href={REPO_URL}
@@ -37,8 +37,9 @@ export default function Header() {
           >
             <Github className="h-5 w-5" />
           </a>
-          <a href="#studio" className="btn-primary">
-            Create a video
+          <a href="#studio" className="btn-primary whitespace-nowrap px-3 sm:px-4">
+            <span className="sm:hidden">Create</span>
+            <span className="hidden sm:inline">Create a video</span>
           </a>
         </div>
       </div>

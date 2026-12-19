@@ -2,18 +2,21 @@
 
 import { useRef, useState } from 'react';
 import { ArrowRight, Check, Play } from 'lucide-react';
+import HfMark from './HfMark';
+import { useAuth } from '../lib/auth';
 import { SHOWCASE, VOICES } from '../lib/content';
 
 const LANGUAGES = new Set(VOICES.map(([id]) => id.slice(0, 2))).size;
 
 const FACTS = [
-  'Open source, Apache-2.0',
+  'Free, on Hugging Face GPUs',
   `${VOICES.length} voices in ${LANGUAGES} languages`,
-  'No GPU needed on your side',
+  'Open source, Apache-2.0',
 ];
 
 export default function Hero() {
   const clip = SHOWCASE[0];
+  const { ready, isSignedIn, canSignIn, user, signIn } = useAuth();
   const video = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
 
@@ -47,12 +50,23 @@ export default function Hero() {
 
           <div className="mt-8 flex flex-wrap gap-3">
             <a href="#studio" className="btn-primary px-5 py-3 text-base">
-              Create a video <ArrowRight className="h-4 w-4" />
+              Create a video — free <ArrowRight className="h-4 w-4" />
             </a>
-            <a href="#showcase" className="btn-secondary px-5 py-3 text-base">
-              Watch examples
-            </a>
+            {ready && !isSignedIn && canSignIn ? (
+              <button type="button" onClick={() => signIn()} className="btn-secondary px-5 py-3 text-base">
+                <HfMark /> Sign in with Hugging Face
+              </button>
+            ) : (
+              <a href="#showcase" className="btn-secondary px-5 py-3 text-base">
+                Watch examples
+              </a>
+            )}
           </div>
+          <p className="mt-3 text-sm text-slate-500">
+            {ready && isSignedIn
+              ? `Signed in${user ? ` as @${user.username}` : ''}: your videos render on your own free daily GPU time.`
+              : 'Sign in with your Hugging Face account to render on your own free daily GPU time, or try it as a guest.'}
+          </p>
 
           <ul className="mt-10 flex flex-wrap gap-x-6 gap-y-2 text-sm text-slate-600">
             {FACTS.map((fact) => (

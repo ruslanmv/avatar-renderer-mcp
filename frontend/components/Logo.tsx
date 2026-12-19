@@ -6,7 +6,7 @@ export default function Logo() {
         <circle cx="16" cy="12.5" r="5" fill="#fff" />
         <path d="M6.5 26c1.2-5 5-7.5 9.5-7.5s8.3 2.5 9.5 7.5z" fill="#818cf8" />
       </svg>
-      <span className="text-base font-semibold tracking-tight text-slate-900">Avatar Renderer</span>
+      <span className="whitespace-nowrap text-base font-semibold tracking-tight text-slate-900">Avatar Renderer</span>
     </span>
   );
 }
