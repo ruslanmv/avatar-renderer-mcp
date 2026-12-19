@@ -22,9 +22,13 @@ ZeroGPU Gradio Space, where subprocess engines can't use the GPU).
 ## Cutover (do this when you've chosen a GPU tier)
 1. In the Space **Settings → Hardware**, select a GPU (T4 small is cheapest; A10G
    is faster for MuseTalk/LatentSync/1080p).
-2. Deploy the Docker build to `ruslanmv/avatar-renderer` (replaces the Gradio
-   ZeroGPU app): push `hf/README.md`, `hf/Dockerfile`, `hf/start.sh`, `app/`,
-   `hf/static/`, `scripts/download_models.sh`, `pyproject.toml`, `LICENSE`.
+2. Deploy the Docker build (replaces the Gradio ZeroGPU app): run the
+   *Sync to Hugging Face Space* workflow by hand with `target: docker`, or
+   `python scripts/deploy_hf_space.py --target docker --space <owner>/<name>`.
+   The script refuses while the Space's hardware is still ZeroGPU — ZeroGPU only
+   runs the Gradio SDK, and a Docker card there ends in "configuration error".
+   Pushes to `master` deploy the ZeroGPU app (`zerogpu/`) unless you change the
+   workflow, so use a separate Space for the Docker build if both should stay up.
 3. First boot is slow: it installs the stack, clones repos, and downloads several
    GB of weights (HEALTHCHECK start-period is 20 min).
 

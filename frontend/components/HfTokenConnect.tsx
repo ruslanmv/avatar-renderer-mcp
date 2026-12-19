@@ -2,65 +2,34 @@
 
 // components/HfTokenConnect.tsx
 // ---------------------------------------------------------------------------
-// Lets a user connect their Hugging Face token so ZeroGPU inference runs on
-// THEIR quota (passed to Client.connect). Token is stored only in localStorage.
+// Alternative to "Sign in with Hugging Face": paste an access token so renders
+// run on the visitor's own ZeroGPU quota. Needed on addresses where OAuth
+// sign-in cannot work (plain localhost); optional everywhere else. The token is
+// kept in this browser only (lib/hfAuth.ts).
 // ---------------------------------------------------------------------------
 
-import { useEffect, useState } from 'react';
-import { Check, KeyRound } from 'lucide-react';
-import { getHfToken, setHfToken, clearHfToken } from '../lib/hfToken';
+import { useState } from 'react';
+import { Loader2 } from 'lucide-react';
+import { useAuth } from '../lib/auth';
 
 export default function HfTokenConnect() {
-  const [connected, setConnected] = useState(false);
-  const [open, setOpen] = useState(false);
+  const { connectToken } = useAuth();
   const [value, setValue] = useState('');
-  const [invalid, setInvalid] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    setConnected(Boolean(getHfToken()));
-  }, []);
-
-  const connect = () => {
-    const t = value.trim();
-    if (!t.startsWith('hf_')) {
-      setInvalid(true);
-      return;
+  const connect = async () => {
+    setBusy(true);
+    setProblem(null);
+    try {
+      await connectToken(value);
+      setValue('');
+    } catch (err) {
+      setProblem(err instanceof Error ? err.message : 'That token could not be used.');
+    } finally {
+      setBusy(false);
     }
-    setHfToken(t);
-    setConnected(true);
-    setOpen(false);
-    setInvalid(false);
-    setValue('');
   };
-
-  const disconnect = () => {
-    clearHfToken();
-    setConnected(false);
-  };
-
-  if (connected) {
-    return (
-      <div className="flex min-h-[2.75rem] items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3">
-        <span className="flex items-center gap-1.5 text-sm font-medium text-emerald-800">
-          <Check className="h-4 w-4" aria-hidden="true" /> Using your token
-        </span>
-        <button type="button" onClick={disconnect} className="text-sm font-medium text-slate-600 hover:text-slate-900">
-          Disconnect
-        </button>
-      </div>
-    );
-  }
-
-  if (!open) {
-    return (
-      <>
-        <button type="button" onClick={() => setOpen(true)} className="btn-secondary w-full">
-          <KeyRound className="h-4 w-4" aria-hidden="true" /> Use my own token
-        </button>
-        <p className="mt-1.5 text-xs text-slate-500">Optional. Renders on your own ZeroGPU quota.</p>
-      </>
-    );
-  }
 
   return (
     <div>
@@ -70,28 +39,29 @@ export default function HfTokenConnect() {
           value={value}
           onChange={(e) => {
             setValue(e.target.value);
-            setInvalid(false);
+            setProblem(null);
           }}
           placeholder="hf_…"
           aria-label="Hugging Face access token"
-          aria-invalid={invalid}
+          aria-invalid={Boolean(problem)}
           autoComplete="off"
           className="field"
-          onKeyDown={(e) => e.key === 'Enter' && connect()}
+          onKeyDown={(e) => e.key === 'Enter' && value.trim() && connect()}
         />
-        <button type="button" onClick={connect} className="btn-primary shrink-0">
-          Connect
+        <button type="button" onClick={connect} disabled={busy || !value.trim()} className="btn-primary shrink-0">
+          {busy && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+          Use token
         </button>
       </div>
-      <p className={`mt-1.5 text-xs ${invalid ? 'text-red-700' : 'text-slate-500'}`}>
-        {invalid ? 'A Hugging Face token starts with “hf_”. ' : 'Kept in this browser only. '}
+      <p className={`mt-1.5 text-xs ${problem ? 'text-red-700' : 'text-slate-500'}`}>
+        {problem ? `${problem} ` : 'A read token is enough. It is kept in this browser only. '}
         <a
           href="https://huggingface.co/settings/tokens"
           target="_blank"
           rel="noreferrer"
           className="font-medium text-indigo-600 hover:text-indigo-800"
         >
-          Get a token
+          Create a token
         </a>
       </p>
     </div>
