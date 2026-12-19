@@ -43,12 +43,46 @@ def test_zerogpu_card_runs_on_zerogpu_hardware(deploy, zerogpu_tree):
 
 def test_zerogpu_tree_has_the_app_and_no_voice_binaries(zerogpu_tree):
     for rel in ("README.md", "space_app.py", "requirements.txt", "packages.txt",
-                "app/__init__.py", "app/render.py", "app/engines.py", "assets/alice.png"):
+                "app/__init__.py", "app/render.py", "app/engines.py", "assets/showcase.json"):
         assert (zerogpu_tree / rel).is_file(), rel
     assert not (zerogpu_tree / "app" / "voices").exists()
     assert not list(zerogpu_tree.rglob("__pycache__"))
     # space_app.py, not app.py: an app.py next to the app/ package would be confusing to import.
     assert not (zerogpu_tree / "app.py").exists()
+
+
+def test_zerogpu_tree_has_every_sample_clip_the_manifest_names(zerogpu_tree):
+    """The Space plays the web page's sample clips: each one named in showcase.json must
+    arrive with its poster and portrait, the way space_app.load_showcase reads them."""
+    import json
+
+    clips = json.loads((zerogpu_tree / "assets" / "showcase.json").read_text(encoding="utf-8"))
+    assert clips, "showcase.json lists no clips"
+    for clip in clips:
+        for key in ("video", "poster"):
+            name = Path(clip[key]).name
+            assert (zerogpu_tree / "assets" / "showcase" / name).is_file(), name
+        assert (zerogpu_tree / "assets" / "avatars" / f"{clip['avatar']}.jpg").is_file(), clip["avatar"]
+        assert clip["script"] and clip["voice"]
+    # The old 5.8 s demo and the GPU test fixtures are not part of the Space.
+    assert not (zerogpu_tree / "assets" / "demo.mp4").exists()
+    assert not (zerogpu_tree / "assets" / "alice.png").exists()
+
+
+def test_space_offers_the_voices_of_its_sample_clips():
+    """Gradio refuses a dropdown value that is not a choice, so "Use this photo and script"
+    needs every sample's voice in VOICE_CHOICES."""
+    import ast
+    import json
+
+    tree = ast.parse((ROOT / "zerogpu" / "space_app.py").read_text(encoding="utf-8"))
+    voices = next(
+        ast.literal_eval(node.value) for node in tree.body
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "VOICE_CHOICES"
+    )
+    offered = {vid for _, vid in voices}
+    clips = json.loads((ROOT / "frontend" / "lib" / "showcase.json").read_text(encoding="utf-8"))
+    assert {c["voice"] for c in clips} <= offered
 
 
 def test_docker_card_is_refused_on_zerogpu(deploy, tmp_path):

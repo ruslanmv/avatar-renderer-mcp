@@ -42,7 +42,12 @@ TREES = {
         ("zerogpu/space_app.py", "space_app.py"),
         ("zerogpu/requirements.txt", "requirements.txt"),
         ("zerogpu/packages.txt", "packages.txt"),
-        ("zerogpu/assets", "assets"),
+        # The sample clips and portraits the web page shows: the Space plays them and
+        # offers them as examples (one copy in git, under frontend/). zerogpu/assets
+        # only holds GPU test fixtures and is not deployed.
+        ("frontend/public/showcase", "assets/showcase"),
+        ("frontend/public/avatars", "assets/avatars"),
+        ("frontend/lib/showcase.json", "assets/showcase.json"),
         ("app", "app"),
         ("LICENSE", "LICENSE"),
     ],

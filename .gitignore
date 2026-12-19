@@ -267,8 +267,7 @@ launcher/web/cache/preview_audio.wav
 !frontend/public/showcase/*.mp4
 !hf/static/demo.mp4
 
-# ZeroGPU Space demo assets (override *.mp4 / *.wav rules)
-!zerogpu/assets/demo.mp4
+# GPU test fixtures (override the *.wav rule)
 !zerogpu/assets/hello.wav
 
 # Engine bake-off output (scripts/bakeoff.py)

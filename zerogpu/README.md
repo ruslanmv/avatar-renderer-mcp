@@ -48,5 +48,13 @@ The premium engines (MuseTalk, LatentSync, Diff2Lip) need the full GPU build
 (`hf/`, see `hf/README_GPU_DEPLOY.md`); they are not offered on this Space, and asking
 for one through the API returns an error instead of a lower-quality substitute.
 
+## Samples
+
+The clips under the player are the ones the web studio shows: one generated portrait
+and a short script each, rendered by this project's live engine (`wav2lip_stream`)
+with GFPGAN — nothing filmed or retouched. *Use this photo and script* fills the form
+so you can render the same portrait yourself. They are made by
+`scripts/web_showcase.py`; the deploy copies them from `frontend/public/showcase`.
+
 Deployed from [github.com/ruslanmv/avatar-renderer-mcp](https://github.com/ruslanmv/avatar-renderer-mcp)
 (`zerogpu/`) by `scripts/deploy_hf_space.py`.

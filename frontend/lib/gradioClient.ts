@@ -14,6 +14,43 @@ import { Client } from '@gradio/client';
 export const HF_SPACE = process.env.NEXT_PUBLIC_HF_SPACE || 'ruslanmv/avatar-renderer';
 export const HF_SPACE_PAGE = /^https?:\/\//.test(HF_SPACE) ? HF_SPACE : `https://huggingface.co/spaces/${HF_SPACE}`;
 
+// ----- cross-site requests to the Space --------------------------------------
+// @gradio/client sends every request with `credentials: "include"`, and its JSON
+// and Authorization headers make the browser ask first (a CORS preflight). On
+// *.hf.space that preflight is answered by Hugging Face's proxy, which does not
+// send `Access-Control-Allow-Credentials`, so the browser blocks every call from
+// another site ("Could not resolve app config"). Nothing here needs cookies — the
+// visitor's token travels in the Authorization header — so requests to the Space
+// are sent without them. Covers the client's own fetches and its event stream,
+// which builds a Request and calls the global fetch.
+let spaceRequestsFixed = false;
+
+function isSpaceUrl(raw: string): boolean {
+  try {
+    const host = new URL(raw, window.location.href).hostname;
+    const configured = /^https?:\/\//.test(HF_SPACE) ? new URL(HF_SPACE).hostname : null;
+    return host.endsWith('.hf.space') || host === configured;
+  } catch {
+    return false;
+  }
+}
+
+export function sendSpaceRequestsWithoutCookies(): void {
+  if (spaceRequestsFixed || typeof window === 'undefined') return;
+  spaceRequestsFixed = true;
+  const original = window.fetch.bind(window);
+  window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+    if (input instanceof Request) {
+      if (input.credentials === 'include' && isSpaceUrl(input.url) && !init?.credentials) {
+        return original(new Request(input, { credentials: 'omit' }), init);
+      }
+    } else if (init?.credentials === 'include' && isSpaceUrl(String(input))) {
+      return original(input, { ...init, credentials: 'omit' });
+    }
+    return original(input, init);
+  };
+}
+
 /** What the render is doing, for the progress overlay. */
 export type RenderStage =
   | { kind: 'connecting' }
@@ -86,7 +123,7 @@ export function classifyError(err: unknown, spaceProblem: string | null = null):
   if (
     spaceProblem ||
     has(
-      /space metadata could not be loaded|could not get (space status|api info)|could not resolve app config|connection errored out|config_error|build_error|runtime_error|paused|space (is )?not running|failed to fetch|networkerror|load failed/i,
+      /space metadata could not be loaded|could not get (space status|api info)|could not resolve app config|cannot destructure property 'config'|connection errored out|config_error|build_error|runtime_error|paused|space (is )?not running|failed to fetch|networkerror|load failed/i,
     )
   ) {
     return new RenderError('space_down', text || spaceProblem || 'The Space is not running.');
@@ -118,6 +155,7 @@ export async function generateAvatar(opts: GenerateOptions): Promise<string> {
   const cancelled = () => new RenderError('cancelled', 'Cancelled.');
   let spaceProblem: string | null = null;
 
+  sendSpaceRequestsWithoutCookies();
   stage({ kind: 'connecting' });
   let client: Client;
   try {
